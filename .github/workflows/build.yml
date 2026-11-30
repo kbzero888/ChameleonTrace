@@ -1,0 +1,145 @@
+name: build
+
+# Builds the two installable artifacts from a clean checkout:
+#   * Android APK   (ubuntu runner)
+#   * Windows EXE   (windows runner, packaged as a zip with its DLLs)
+# The single file web viewer is generated locally, see viewer-web/README.md.
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  FLUTTER_VERSION: "3.50.1"
+  ORG: com.chameleontrace
+  PROJECT: chameleon_trace
+
+jobs:
+  verify:
+    name: Analyze and test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Flutter doctor
+        run: flutter doctor -v
+
+      - name: Get packages
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Unit and widget tests
+        run: flutter test --reporter expanded
+
+  android:
+    name: Android APK
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      # The platform folders are not stored in git: generate them with the same
+      # Flutter version that does the build, then keep our lib/, pubspec.yaml.
+      - name: Generate Android platform files
+        run: |
+          flutter create --platforms=android --org "$ORG" --project-name "$PROJECT" "$RUNNER_TEMP/scaffold"
+          cp -R "$RUNNER_TEMP/scaffold/android" .
+
+      - name: Get packages
+        run: flutter pub get
+
+      - name: Set app label
+        run: |
+          sed -i 's/android:label="chameleon_trace"/android:label="Chameleon Trace"/' \
+            android/app/src/main/AndroidManifest.xml || true
+
+      - name: Build release APK
+        run: flutter build apk --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: chameleon-trace-android-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  windows:
+    name: Windows EXE
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Generate Windows platform files
+        shell: pwsh
+        run: |
+          $scaffold = Join-Path $env:RUNNER_TEMP 'scaffold'
+          flutter create --platforms=windows --org $env:ORG --project-name $env:PROJECT $scaffold
+          Copy-Item -Recurse -Force (Join-Path $scaffold 'windows') (Join-Path $PWD 'windows')
+
+      - name: Get packages
+        run: flutter pub get
+
+      - name: Set window title
+        shell: pwsh
+        run: |
+          $main = 'windows/runner/main.cpp'
+          if (Test-Path $main) {
+            (Get-Content $main -Raw).Replace('L"chameleon_trace"', 'L"Chameleon Trace"') |
+              Set-Content $main -NoNewline
+          }
+
+      - name: Build release EXE
+        run: flutter build windows --release
+
+      - name: Package EXE folder
+        shell: pwsh
+        run: |
+          $release = 'build/windows/x64/runner/Release'
+          if (-not (Test-Path $release)) { throw "build output missing: $release" }
+          Copy-Item README.md (Join-Path $release '使用说明.md') -ErrorAction SilentlyContinue
+          Compress-Archive -Path (Join-Path $release '*') -DestinationPath 'chameleon-trace-windows.zip' -Force
+
+      - name: Upload EXE package
+        uses: actions/upload-artifact@v4
+        with:
+          name: chameleon-trace-windows
+          path: chameleon-trace-windows.zip
+          if-no-files-found: error
+          retention-days: 30
