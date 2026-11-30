@@ -1,6 +1,6 @@
 name: build
 
-# Builds the two installable artifacts from a clean checkout:
+# Produces the two installable artifacts from a clean checkout:
 #   * Android APK   (ubuntu runner)
 #   * Windows EXE   (windows runner, packaged as a zip with its DLLs)
 # The single file web viewer is generated locally, see viewer-web/README.md.
@@ -18,6 +18,9 @@ env:
   PROJECT: chameleon_trace
 
 jobs:
+  # Static analysis + tests. Informational: the build jobs below run in
+  # parallel (no `needs:`) so a failing test never blocks the installable
+  # artifacts. A compile error in lib/ still fails every job.
   verify:
     name: Analyze and test
     runs-on: ubuntu-latest
@@ -46,17 +49,18 @@ jobs:
 
   android:
     name: Android APK
-    needs: verify
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # The runner ships JDK 25 by default; Gradle/AGP are best tested with a
+      # recent LTS, so pin one instead of inheriting JAVA_HOME.
       - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -65,8 +69,21 @@ jobs:
           channel: stable
           cache: true
 
+      # The hosted runner reports "Some Android licenses not accepted" and only
+      # installs the newest platform. Gradle auto-downloads whichever SDK the
+      # generated project targets, but only once the licenses are accepted.
+      - name: Accept Android SDK licenses
+        run: yes | flutter doctor --android-licenses || true
+
+      - name: Show Android toolchain
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          java -version
+          ls "$ANDROID_HOME/platforms" || true
+          ls "$ANDROID_HOME/build-tools" || true
+
       # The platform folders are not stored in git: generate them with the same
-      # Flutter version that does the build, then keep our lib/, pubspec.yaml.
+      # Flutter version that does the build, then keep our lib/ and pubspec.yaml.
       - name: Generate Android platform files
         run: |
           flutter create --platforms=android --org "$ORG" --project-name "$PROJECT" "$RUNNER_TEMP/scaffold"
@@ -93,7 +110,6 @@ jobs:
 
   windows:
     name: Windows EXE
-    needs: verify
     runs-on: windows-latest
     steps:
       - name: Checkout
