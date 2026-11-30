@@ -1,5 +1,6 @@
 import 'dart:typed_data';
 
+import 'package:chameleon_trace/core/hf_sniff.dart';
 import 'package:chameleon_trace/core/samples.dart';
 import 'package:chameleon_trace/core/trace_format.dart';
 import 'package:flutter_test/flutter_test.dart';
