@@ -1,0 +1,857 @@
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../core/hf_sniff.dart';
+import '../core/samples.dart';
+import '../core/trace_format.dart';
+import 'widgets.dart';
+
+/// Direction filter for the frame transcript.
+enum FrameFilter { all, reader, card }
+
+class TracePage extends StatefulWidget {
+  const TracePage({
+    super.key,
+    this.initialBytes,
+    this.initialName,
+  });
+
+  /// Optional capture to open right away (used by tests and for file
+  /// association style launches).
+  final Uint8List? initialBytes;
+  final String? initialName;
+
+  @override
+  State<TracePage> createState() => _TracePageState();
+}
+
+class _TracePageState extends State<TracePage>
+    with SingleTickerProviderStateMixin {
+  static const int _rawPreviewBytes = 8192;
+
+  late final TabController _tabs;
+  final TextEditingController _searchController = TextEditingController();
+
+  HfSniffCapture? _capture;
+  TraceLoadResult? _result;
+  Uint8List? _sourceBytes;
+  String _sourceName = '';
+  TraceFormat _format = TraceFormat.auto;
+  FrameFilter _filter = FrameFilter.all;
+  String _query = '';
+  String? _error;
+  bool _busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _tabs = TabController(length: 4, vsync: this);
+    final bytes = widget.initialBytes;
+    if (bytes != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _applyBytes(bytes, widget.initialName ?? '启动时载入');
+        }
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _tabs.dispose();
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  // ---------------------------------------------------------------- loading --
+
+  void _applyBytes(Uint8List bytes, String name) {
+    try {
+      final result = loadTrace(bytes, format: _format);
+      setState(() {
+        _sourceBytes = bytes;
+        _sourceName = name;
+        _result = result;
+        _capture = result.capture;
+        _error = null;
+        _query = '';
+        _filter = FrameFilter.all;
+        _searchController.clear();
+      });
+      if (_tabs.index != 0) {
+        _tabs.index = 0;
+      }
+    } on TraceFormatException catch (error) {
+      setState(() => _error = error.message);
+    } catch (error) {
+      setState(() => _error = '解析失败：$error');
+    }
+  }
+
+  void _changeFormat(TraceFormat format) {
+    if (format == _format) {
+      return;
+    }
+    setState(() => _format = format);
+    final bytes = _sourceBytes;
+    if (bytes != null) {
+      _applyBytes(bytes, _sourceName);
+    }
+  }
+
+  Future<void> _openFile() async {
+    if (_busy) {
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final XFile? file = await openFile();
+      if (file == null) {
+        return;
+      }
+      final bytes = await file.readAsBytes();
+      if (!mounted) {
+        return;
+      }
+      _applyBytes(bytes, file.name.isEmpty ? '未命名文件' : file.name);
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() => _error = '打开文件失败：$error');
+    } finally {
+      if (mounted) {
+        setState(() => _busy = false);
+      }
+    }
+  }
+
+  Future<void> _pasteHex() async {
+    final controller = TextEditingController();
+    try {
+      final text = await showDialog<String>(
+        context: context,
+        builder: (dialogContext) {
+          return AlertDialog(
+            title: const Text('粘贴十六进制'),
+            content: SizedBox(
+              width: 620,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('支持空格、逗号、换行分隔，可带 0x 前缀。'),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: controller,
+                    minLines: 8,
+                    maxLines: 14,
+                    autofocus: true,
+                    style: kMonoSmallStyle,
+                    decoration: const InputDecoration(
+                      border: OutlineInputBorder(),
+                      hintText: '93 70 A1 B2 C3 D4 04 ...',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () =>
+                    Navigator.of(dialogContext).pop(controller.text),
+                child: const Text('解析'),
+              ),
+            ],
+          );
+        },
+      );
+      if (!mounted || text == null || text.trim().isEmpty) {
+        return;
+      }
+      _applyBytes(parseHexInput(text), '粘贴的十六进制');
+    } on TraceFormatException catch (error) {
+      if (mounted) {
+        setState(() => _error = error.message);
+      }
+    } finally {
+      controller.dispose();
+    }
+  }
+
+  void _loadSample(SampleTrace sample) {
+    _applyBytes(buildSampleTrace(sample), '示例：${sample.title}');
+  }
+
+  Future<void> _exportTrace() async {
+    final capture = _capture;
+    if (capture == null) {
+      return;
+    }
+
+    if (!(Platform.isWindows || Platform.isLinux || Platform.isMacOS)) {
+      await _copyText(
+        buildTranscriptText(capture, sourceName: _sourceName),
+        '已复制文本报告，可粘贴到聊天或笔记里保存',
+      );
+      return;
+    }
+
+    final suggested =
+        'chameleon-trace-${DateTime.now().toIso8601String().replaceAll(':', '-')}.trace';
+    try {
+      final FileSaveLocation? location =
+          await getSaveLocation(suggestedName: suggested);
+      if (location == null) {
+        return;
+      }
+      await XFile.fromData(
+        capture.rawBytes,
+        name: suggested,
+        mimeType: 'application/octet-stream',
+      ).saveTo(location.path);
+      if (!mounted) {
+        return;
+      }
+      _toast('已保存到 ${location.path}');
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      _toast('保存失败：$error');
+    }
+  }
+
+  Future<void> _copyText(String text, String message) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) {
+      return;
+    }
+    _toast(message);
+  }
+
+  void _toast(String message) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) {
+      return;
+    }
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  // ------------------------------------------------------------------ build --
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final capture = _capture;
+
+    return CallbackShortcuts(
+      bindings: <ShortcutActivator, VoidCallback>{
+        const SingleActivator(LogicalKeyboardKey.keyO, control: true): () =>
+            _openFile(),
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          appBar: AppBar(
+            titleSpacing: 16,
+            title: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  'Chameleon Trace',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
+                ),
+                if (capture != null)
+                  Text(
+                    '${_result?.format.label ?? ''} · ${capture.frames.length} 帧',
+                    style: theme.textTheme.labelSmall,
+                  ),
+              ],
+            ),
+            actions: [
+              IconButton(
+                tooltip: '打开文件 (Ctrl+O)',
+                onPressed: _busy ? null : _openFile,
+                icon: const Icon(Icons.folder_open_outlined),
+              ),
+              IconButton(
+                tooltip: '粘贴十六进制',
+                onPressed: _busy ? null : _pasteHex,
+                icon: const Icon(Icons.content_paste),
+              ),
+              IconButton(
+                tooltip: '导出 .trace',
+                onPressed: capture == null ? null : _exportTrace,
+                icon: const Icon(Icons.ios_share),
+              ),
+              PopupMenuButton<TraceFormat>(
+                tooltip: '输入格式',
+                icon: const Icon(Icons.tune),
+                onSelected: _changeFormat,
+                itemBuilder: (context) => [
+                  for (final format in TraceFormat.values)
+                    CheckedPopupMenuItem<TraceFormat>(
+                      value: format,
+                      checked: _format == format,
+                      child: Text(format.label),
+                    ),
+                ],
+              ),
+              const SizedBox(width: 4),
+            ],
+          ),
+          body: SafeArea(
+            child: Column(
+              children: [
+                if (_error != null) _buildBanner(_error!, isError: true),
+                Expanded(
+                  child: capture == null
+                      ? _buildEmpty()
+                      : _buildLoaded(capture),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBanner(String message, {required bool isError}) {
+    final scheme = Theme.of(context).colorScheme;
+    final background =
+        isError ? scheme.errorContainer : scheme.secondaryContainer;
+    final foreground =
+        isError ? scheme.onErrorContainer : scheme.onSecondaryContainer;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+      child: Material(
+        color: background,
+        borderRadius: BorderRadius.circular(12),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 8, 6, 8),
+          child: Row(
+            children: [
+              Icon(
+                isError ? Icons.error_outline : Icons.info_outline,
+                size: 18,
+                color: foreground,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(message, style: TextStyle(color: foreground)),
+              ),
+              IconButton(
+                tooltip: '关闭',
+                onPressed: () => setState(() => _error = null),
+                icon: const Icon(Icons.close, size: 16),
+                visualDensity: VisualDensity.compact,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildEmpty() {
+    return EmptyState(
+      onOpen: _openFile,
+      onPaste: _pasteHex,
+      onSample: _loadSample,
+    );
+  }
+
+  Widget _buildLoaded(HfSniffCapture capture) {
+    return Column(
+      children: [
+        _buildSourceBar(capture),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TabBar(
+            controller: _tabs,
+            isScrollable: true,
+            tabAlignment: TabAlignment.start,
+            tabs: const [
+              Tab(text: '摘要'),
+              Tab(text: '帧'),
+              Tab(text: '随机数'),
+              Tab(text: '原始数据'),
+            ],
+          ),
+        ),
+        Expanded(
+          child: TabBarView(
+            controller: _tabs,
+            children: [
+              _buildSummaryTab(capture),
+              _buildFramesTab(capture),
+              _buildNoncesTab(capture),
+              _buildRawTab(capture),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSourceBar(HfSniffCapture capture) {
+    final result = _result;
+    final scheme = Theme.of(context).colorScheme;
+
+    return SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+      child: Row(
+        children: [
+          _chip(Icons.insert_drive_file_outlined, _sourceName),
+          _chip(Icons.memory, result?.format.label ?? ''),
+          _chip(Icons.view_list_outlined, '${capture.frames.length} 帧'),
+          if (result != null && result.hasTrailingBytes)
+            _chip(
+              Icons.warning_amber_rounded,
+              '尾部 ${result.trailingBytes} 字节未使用',
+              color: scheme.tertiary,
+            ),
+          TextButton.icon(
+            onPressed: () => _copyText(
+              buildTranscriptText(capture, sourceName: _sourceName),
+              '已复制文本报告',
+            ),
+            icon: const Icon(Icons.copy_all, size: 18),
+            label: const Text('复制报告'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _chip(IconData icon, String label, {Color? color}) {
+    final scheme = Theme.of(context).colorScheme;
+    final tone = color ?? scheme.onSurfaceVariant;
+    return Padding(
+      padding: const EdgeInsets.only(right: 8),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: tone.withValues(alpha: 0.10),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: tone.withValues(alpha: 0.22)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 14, color: tone),
+            const SizedBox(width: 6),
+            Text(label, style: TextStyle(fontSize: 12, color: tone)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------- summary --
+
+  Widget _buildSummaryTab(HfSniffCapture capture) {
+    final theme = Theme.of(context);
+    final summary = capture.summary;
+    final amount = _amountText(summary);
+    final result = _result;
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+      children: [
+        Wrap(
+          spacing: 12,
+          runSpacing: 12,
+          children: [
+            StatCard(
+              title: '帧数',
+              value: '${summary.frameCount}',
+              subtitle:
+                  '读卡器 ${summary.readerFrameCount} / 卡 ${summary.cardFrameCount}',
+            ),
+            StatCard(
+              title: 'UID',
+              value: summary.uid ?? '未识别',
+              subtitle: summary.uid == null ? '抓包里没有 SELECT 响应' : 'ISO14443-A UID',
+            ),
+            StatCard(
+              title: '协议',
+              value: summary.ratsSeen ? 'ISO14443-4' : 'ISO14443-A',
+              subtitle: summary.ratsSeen ? '检测到 RATS' : '未检测到 RATS',
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        Panel(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('抓包摘要', style: theme.textTheme.titleMedium),
+              const SizedBox(height: 12),
+              InfoRow('读卡器 → 卡', '${summary.readerFrameCount} 帧'),
+              InfoRow('卡 → 读卡器', '${summary.cardFrameCount} 帧'),
+              InfoRow('UID', summary.uid ?? '未识别', mono: true),
+              InfoRow(
+                '协议',
+                summary.ratsSeen ? 'ISO14443-4（RATS 之后走 APDU）' : 'ISO14443-A',
+              ),
+              InfoRow('认证请求', _authText(summary)),
+              if (summary.aids.isNotEmpty)
+                InfoRow('应用 (AID)', summary.aids.join('\n'), mono: true),
+              if (summary.atcLabel != null)
+                InfoRow('ATC 标签', summary.atcLabel!, mono: true),
+              if (amount != null) InfoRow('金额', amount),
+              if (summary.arqcSeen) InfoRow('AC 类型', 'ARQC（联机授权）'),
+              if (summary.tcSeen) InfoRow('AC 类型', 'TC（脱机批准）'),
+              if (summary.halted) InfoRow('结束状态', 'HALT / DESELECT'),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        Panel(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('文件信息', style: theme.textTheme.titleMedium),
+              const SizedBox(height: 12),
+              InfoRow('来源', _sourceName.isEmpty ? '未知' : _sourceName),
+              InfoRow('格式', result?.format.label ?? '未知'),
+              InfoRow('原始字节', '${capture.rawBytes.length} 字节'),
+              InfoRow('解析帧数', '${capture.frames.length}'),
+              InfoRow(
+                '未使用字节',
+                result == null || !result.hasTrailingBytes
+                    ? '0'
+                    : '${result.trailingBytes}（文件尾部多余数据）',
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  String _authText(HfSniffSummary summary) {
+    if (summary.authRequests.isEmpty) {
+      return '无';
+    }
+    final parts = <String>[];
+    for (final request in summary.authRequests) {
+      parts.add(
+        request.block >= 0
+            ? '${request.keyType} · block ${request.block}'
+            : request.keyType,
+      );
+    }
+    return parts.join('\n');
+  }
+
+  String? _amountText(HfSniffSummary summary) {
+    final minor = summary.amountMinorUnits;
+    if (minor == null) {
+      return null;
+    }
+    final fraction = (minor % 100).toString().padLeft(2, '0');
+    return '${minor ~/ 100}.$fraction';
+  }
+
+  // ----------------------------------------------------------------- frames --
+
+  List<MapEntry<int, HfSniffAnnotatedFrame>> _visibleFrames(
+    HfSniffCapture capture,
+  ) {
+    final frames = capture.annotatedFrames;
+    final query = _query.trim().toLowerCase();
+    final entries = <MapEntry<int, HfSniffAnnotatedFrame>>[];
+
+    for (int i = 0; i < frames.length; i++) {
+      final annotated = frames[i];
+      final frame = annotated.frame;
+      if (_filter == FrameFilter.reader && !frame.isReaderToCard) {
+        continue;
+      }
+      if (_filter == FrameFilter.card && !frame.isCardToReader) {
+        continue;
+      }
+      if (query.isNotEmpty) {
+        final haystack =
+            '${formatHexBytes(frame.data)} ${annotated.label}'.toLowerCase();
+        if (!haystack.contains(query)) {
+          continue;
+        }
+      }
+      entries.add(MapEntry<int, HfSniffAnnotatedFrame>(i, annotated));
+    }
+
+    return entries;
+  }
+
+  Widget _buildFramesTab(HfSniffCapture capture) {
+    final entries = _visibleFrames(capture);
+
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+          child: _buildFilterRow(),
+        ),
+        Expanded(
+          child: entries.isEmpty
+              ? const Center(child: Text('没有匹配的帧'))
+              : ListView.builder(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                  itemCount: entries.length,
+                  itemBuilder: (context, index) {
+                    final entry = entries[index];
+                    return FrameBubble(
+                      index: entry.key,
+                      annotated: entry.value,
+                      onCopy: () => _copyText(
+                        formatHexBytes(entry.value.frame.data),
+                        '已复制 #${entry.key + 1} 的十六进制',
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildFilterRow() {
+    final search = TextField(
+      controller: _searchController,
+      onChanged: (value) => setState(() => _query = value),
+      decoration: const InputDecoration(
+        isDense: true,
+        border: OutlineInputBorder(),
+        prefixIcon: Icon(Icons.search, size: 18),
+        hintText: '搜索十六进制或协议名，例如 AUTH / 9F36',
+      ),
+    );
+
+    final chips = Wrap(
+      spacing: 8,
+      children: [
+        ChoiceChip(
+          label: const Text('全部'),
+          selected: _filter == FrameFilter.all,
+          onSelected: (_) => setState(() => _filter = FrameFilter.all),
+        ),
+        ChoiceChip(
+          label: const Text('读卡器 → 卡'),
+          selected: _filter == FrameFilter.reader,
+          onSelected: (_) => setState(() => _filter = FrameFilter.reader),
+        ),
+        ChoiceChip(
+          label: const Text('卡 → 读卡器'),
+          selected: _filter == FrameFilter.card,
+          onSelected: (_) => setState(() => _filter = FrameFilter.card),
+        ),
+      ],
+    );
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth < 640) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [search, const SizedBox(height: 8), chips],
+          );
+        }
+        return Row(
+          children: [
+            Expanded(child: search),
+            const SizedBox(width: 12),
+            chips,
+          ],
+        );
+      },
+    );
+  }
+
+  // ----------------------------------------------------------------- nonces --
+
+  Widget _buildNoncesTab(HfSniffCapture capture) {
+    final theme = Theme.of(context);
+    final groups = capture.nonceGroups;
+
+    if (groups.isEmpty) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Text(
+            '抓包里没有 MIFARE Classic 认证交换。\n'
+            '需要 0x60/0x61 → 4 字节 NT → 8 字节 NR||AR 这样的三步流程。',
+            textAlign: TextAlign.center,
+            style: theme.textTheme.bodyMedium,
+          ),
+        ),
+      );
+    }
+
+    final recoverable = groups.where((group) => group.canRecover).toList();
+    final allCommands = StringBuffer();
+    for (final group in groups) {
+      allCommands.writeln('# UID ${group.uid} · block ${group.block} · Key${group.keyType}');
+      allCommands.writeln(buildMfkey64Command(group));
+      if (group.canRecover) {
+        allCommands.writeln(buildMfkey32Command(group));
+      }
+      allCommands.writeln();
+    }
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '共 ${groups.length} 组随机数，其中 ${recoverable.length} 组可以离线解密钥（需要 2 次认证）。',
+                style: theme.textTheme.bodySmall,
+              ),
+            ),
+            TextButton.icon(
+              onPressed: () => _copyText(allCommands.toString(), '已复制全部 mfkey 命令'),
+              icon: const Icon(Icons.copy_all, size: 18),
+              label: const Text('复制全部命令'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        for (final group in groups) ...[
+          _buildNonceGroup(group),
+          const SizedBox(height: 12),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildNonceGroup(HfSniffNonceGroup group) {
+    final theme = Theme.of(context);
+    final mfkey64 = buildMfkey64Command(group);
+    final mfkey32 = group.canRecover ? buildMfkey32Command(group) : '';
+
+    return Panel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.key_outlined, size: 18, color: theme.colorScheme.primary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'UID ${group.uid} · block ${group.block} · Key${group.keyType}',
+                  style: theme.textTheme.titleSmall,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          for (int i = 0; i < group.exchanges.length; i++)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: MonoBlock(
+                '#${i + 1}  NT=${group.exchanges[i].ntHex}  '
+                'NR=${group.exchanges[i].nrHex}  AR=${group.exchanges[i].arHex}',
+                small: true,
+              ),
+            ),
+          const SizedBox(height: 8),
+          if (!group.canRecover)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Text(
+                '只有 1 组随机数，还不能解出密钥；再抓一次同样的认证即可凑齐 2 组。',
+                style: theme.textTheme.bodySmall,
+              ),
+            ),
+          _commandRow('mfkey64', mfkey64),
+          if (mfkey32.isNotEmpty) _commandRow('mfkey32v2', mfkey32),
+        ],
+      ),
+    );
+  }
+
+  Widget _commandRow(String label, String command) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 2),
+            child: SizedBox(
+              width: 82,
+              child: Text(label, style: theme.textTheme.labelMedium),
+            ),
+          ),
+          Expanded(child: MonoBlock(command, small: true)),
+          IconButton(
+            tooltip: '复制命令',
+            onPressed: () => _copyText(command, '已复制 $label 命令'),
+            icon: const Icon(Icons.copy, size: 16),
+            visualDensity: VisualDensity.compact,
+          ),
+        ],
+      ),
+    );
+  }
+
+  // -------------------------------------------------------------------- raw --
+
+  Widget _buildRawTab(HfSniffCapture capture) {
+    final theme = Theme.of(context);
+    final total = capture.rawBytes.length;
+    final shown = total > _rawPreviewBytes ? _rawPreviewBytes : total;
+    final dump = buildHexDumpText(capture.rawBytes, maxBytes: _rawPreviewBytes);
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                total > shown
+                    ? '显示前 $shown / 共 $total 字节。导出的 .trace 与这里看到的完全一致。'
+                    : '共 $total 字节，完整显示。',
+                style: theme.textTheme.bodySmall,
+              ),
+            ),
+            TextButton.icon(
+              onPressed: () => _copyText(
+                buildHexDumpText(capture.rawBytes, maxBytes: total),
+                '已复制全部十六进制',
+              ),
+              icon: const Icon(Icons.copy_all, size: 18),
+              label: const Text('复制全部'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Panel(
+          padding: const EdgeInsets.all(12),
+          child: MonoBlock(dump, small: true),
+        ),
+      ],
+    );
+  }
+}

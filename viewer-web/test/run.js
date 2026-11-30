@@ -1,0 +1,399 @@
+/*
+ * Node test suite for the web viewer core.
+ * Run with:  node viewer-web/test/run.js
+ *
+ * The expectations are the same ones `test/hf_sniff_test.dart` and
+ * `test/trace_format_test.dart` assert, so the Dart app and the web app are
+ * pinned to identical output.
+ */
+'use strict';
+
+const assert = require('node:assert/strict');
+const HfSniff = require('../src/hfsniff.js');
+const Trace = require('../src/trace.js');
+
+let passed = 0;
+const failures = [];
+
+function test(name, fn) {
+  try {
+    fn();
+    passed++;
+    console.log('  ok   ' + name);
+  } catch (error) {
+    failures.push({ name, error });
+    console.log('  FAIL ' + name);
+    console.log('       ' + (error && error.message ? error.message : error));
+  }
+}
+
+function packFrame(data, isTx, rawBitLength) {
+  const payload = Uint8Array.from(data);
+  const bitLength = rawBitLength === undefined ? payload.length * 9 : rawBitLength;
+  const bytes = rawBitLength === undefined ? packParityBytes(payload) : payload;
+  const header = bitLength | (isTx ? 0x8000 : 0x0000);
+  return [(header >> 8) & 0xff, header & 0xff, ...bytes];
+}
+
+function packParityBytes(data) {
+  const bits = [];
+  for (const byte of data) {
+    for (let bit = 0; bit < 8; bit++) {
+      bits.push((byte >> bit) & 1);
+    }
+    bits.push(0);
+  }
+
+  const output = [];
+  for (let index = 0; index < bits.length; index += 8) {
+    const end = Math.min(index + 8, bits.length);
+    let value = 0;
+    for (let bit = index; bit < end; bit++) {
+      value |= bits[bit] << (bit - index);
+    }
+    output.push(value);
+  }
+  return output;
+}
+
+function frameOf(bytes, cardToReader, bitLength) {
+  const data = Uint8Array.from(bytes);
+  return HfSniff.makeFrame(
+    bitLength === undefined ? data.length * 9 : bitLength,
+    bitLength === undefined ? data.length * 8 : bitLength,
+    data,
+    new Uint8Array(0),
+    cardToReader ? 'cardToReader' : 'readerToCard'
+  );
+}
+
+function labelsOf(frames) {
+  return HfSniff.annotateHf14aSniffFrames(frames).map((entry) => entry.label);
+}
+
+// ------------------------------------------------------------------ parsing --
+
+test('parseChameleonHfSniffFrames strips parity bits and keeps direction', () => {
+  const raw = Uint8Array.from([
+    ...packFrame([0x26], false, 7),
+    ...packFrame([0xde, 0xad, 0xbe, 0xef], true),
+  ]);
+
+  const frames = HfSniff.parseChameleonHfSniffFrames(raw);
+
+  assert.equal(frames.length, 2);
+  assert.equal(frames[0].rawBitLength, 7);
+  assert.equal(frames[0].bitLength, 7);
+  assert.equal(frames[0].isReaderToCard, true);
+  assert.deepEqual(Array.from(frames[0].data), [0x26]);
+  assert.equal(frames[1].bitLength, 32);
+  assert.equal(frames[1].isCardToReader, true);
+  assert.deepEqual(Array.from(frames[1].data), [0xde, 0xad, 0xbe, 0xef]);
+});
+
+test('summarize extracts uid, protocol, aid and auth requests', () => {
+  const raw = Uint8Array.from([
+    ...packFrame([0x93, 0x70, 0x11, 0x22, 0x33, 0x44], false),
+    ...packFrame([0xe0, 0x80], false),
+    ...packFrame(
+      [0x00, 0xa4, 0x04, 0x00, 0x07, 0xa0, 0x00, 0x00, 0x00, 0x04, 0x10, 0x10],
+      false
+    ),
+    ...packFrame([0x60, 0x04], false),
+  ]);
+
+  const capture = Trace.captureFromChameleonBytes(raw);
+
+  assert.equal(capture.summary.uid, '11 22 33 44');
+  assert.equal(capture.summary.ratsSeen, true);
+  assert.equal(capture.summary.aids.length, 1);
+  assert.ok(capture.summary.aids[0].includes('Mastercard'));
+  assert.equal(capture.summary.authRequests.length, 1);
+  assert.equal(capture.summary.authRequests[0].keyType, 'KeyA');
+  assert.equal(capture.summary.authRequests[0].block, 0x04);
+});
+
+test('nonce extraction groups paired exchanges and builds mfkey commands', () => {
+  const raw = Uint8Array.from([
+    ...packFrame([0x93, 0x70, 0x11, 0x22, 0x33, 0x44], false),
+    ...packFrame([0x60, 0x04], false),
+    ...packFrame([0x01, 0x02, 0x03, 0x04], true),
+    ...packFrame([0x10, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23], false),
+    ...packFrame([0x60, 0x04], false),
+    ...packFrame([0x05, 0x06, 0x07, 0x08], true),
+    ...packFrame([0x30, 0x31, 0x32, 0x33, 0x40, 0x41, 0x42, 0x43], false),
+  ]);
+
+  const capture = Trace.captureFromChameleonBytes(raw);
+
+  assert.equal(capture.nonces.length, 2);
+  assert.equal(capture.nonceGroups.length, 1);
+  const group = capture.nonceGroups[0];
+  assert.equal(group.canRecover, true);
+  assert.equal(group.uid, '11223344');
+  assert.equal(group.block, 0x04);
+  assert.equal(
+    HfSniff.buildMfkey64Command(group),
+    'mfkey64 11223344 01020304 10111213 20212223 05060708'
+  );
+  assert.equal(
+    HfSniff.buildMfkey32Command(group),
+    'mfkey32v2 11223344 01020304 10111213 20212223 05060708 30313233 40414243'
+  );
+});
+
+test('a single exchange keeps the placeholder mfkey64 command', () => {
+  const raw = Uint8Array.from([
+    ...packFrame([0x93, 0x70, 0x11, 0x22, 0x33, 0x44], false),
+    ...packFrame([0x60, 0x04], false),
+    ...packFrame([0x01, 0x02, 0x03, 0x04], true),
+    ...packFrame([0x10, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23], false),
+  ]);
+
+  const group = Trace.captureFromChameleonBytes(raw).nonceGroups[0];
+
+  assert.equal(group.canRecover, false);
+  assert.equal(
+    HfSniff.buildMfkey64Command(group),
+    'mfkey64 11223344 01020304 10111213 20212223 <nt2>'
+  );
+  assert.equal(HfSniff.buildMfkey32Command(group), '');
+});
+
+test('proxmark round-trip preserves data, bit length and direction', () => {
+  const raw = Uint8Array.from([
+    ...packFrame([0x26], false, 7),
+    ...packFrame([0x93, 0x70, 0x11, 0x22, 0x33, 0x44], false),
+    ...packFrame([0x08], true),
+    ...packFrame([0x10, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23], false),
+  ]);
+
+  const fromChameleon = Trace.captureFromChameleonBytes(raw);
+  const roundTripped = Trace.captureFromProxmarkTrace(fromChameleon.rawBytes);
+
+  assert.equal(roundTripped.frames.length, fromChameleon.frames.length);
+  for (let i = 0; i < fromChameleon.frames.length; i++) {
+    assert.deepEqual(
+      Array.from(roundTripped.frames[i].data),
+      Array.from(fromChameleon.frames[i].data)
+    );
+    assert.equal(
+      roundTripped.frames[i].bitLength,
+      fromChameleon.frames[i].bitLength
+    );
+    assert.equal(
+      roundTripped.frames[i].direction,
+      fromChameleon.frames[i].direction
+    );
+  }
+  assert.equal(roundTripped.frames[0].isShortFrame, true);
+  assert.equal(roundTripped.frames[0].bitLength, 7);
+});
+
+// ----------------------------------------------------------------- decoding --
+
+test('decodes ISO14443-A commands and responses', () => {
+  const labels = labelsOf([
+    frameOf([0x26], false, 7),
+    frameOf([0x04, 0x00], true),
+    frameOf([0x93, 0x20]),
+    frameOf([0x04, 0xa2, 0xb3, 0xc4, 0xd1], true),
+    frameOf([0x93, 0x70, 0x04, 0xa2, 0xb3, 0xc4, 0xd1]),
+    frameOf([0x08], true),
+    frameOf([0x60, 0x04]),
+    frameOf([0xe0, 0x80]),
+    frameOf([0x50, 0x00]),
+  ]);
+
+  assert.equal(labels[0], 'REQA');
+  assert.ok(labels[1].includes('ATQA'));
+  assert.ok(labels[1].includes('0x0004'));
+  assert.ok(labels[2].includes('ANTICOLL CL1'));
+  assert.ok(labels[3].includes('BCC=0xD1 (OK)'));
+  assert.equal(labels[4], 'SELECT CL1  UID=04 a2 b3 c4');
+  assert.ok(labels[5].includes('MIFARE Classic 1K'));
+  assert.ok(labels[6].includes('AUTH KeyA'));
+  assert.equal(labels[7], 'RATS  FSDI=8 CID=0');
+  assert.equal(labels[8], 'HALT');
+});
+
+test('decodes APDU commands, known AIDs and status words', () => {
+  const labels = labelsOf([
+    frameOf([
+      0x00, 0xa4, 0x04, 0x00, 0x07, 0xa0, 0x00, 0x00, 0x00, 0x04, 0x10, 0x10,
+    ]),
+    frameOf([0x80, 0xa8, 0x00, 0x00, 0x05, 0x83, 0x03, 0x00, 0x00, 0x00]),
+    frameOf([0x80, 0xae, 0x80, 0x00, 0x01, 0x00]),
+    frameOf([0x80, 0xca, 0x9f, 0x36]),
+    frameOf([0x9f, 0x36, 0x02, 0x00, 0x05, 0x90, 0x00], true),
+    frameOf(
+      [
+        0x6f, 0x09, 0x84, 0x07, 0xa0, 0x00, 0x00, 0x00, 0x04, 0x10, 0x10, 0x90,
+        0x00,
+      ],
+      true
+    ),
+    frameOf([0x00, 0x05, 0x90, 0x00], true),
+  ]);
+
+  assert.ok(labels[0].includes('SELECT AID'));
+  assert.ok(labels[0].includes('(Mastercard)'));
+  assert.equal(labels[1], 'GPO  (Get Processing Options)');
+  assert.equal(labels[2], 'GENERATE AC  requesting ARQC');
+  assert.ok(labels[3].includes('GET DATA'));
+  assert.ok(labels[3].includes('(ATC)'));
+  assert.equal(labels[4], 'SW 90 00  OK');
+  assert.equal(labels[5], 'SW 90 00  OK');
+  assert.equal(labels[6], 'APDU  CLA=00 INS=05 P1=90 P2=00');
+});
+
+// --------------------------------------------------------------- detection --
+
+test('auto detection prefers Proxmark3 for a saved trace', () => {
+  const bytes = Trace.buildSampleTrace('mifare');
+  const result = Trace.loadTrace(bytes);
+
+  assert.equal(result.format, 'proxmark');
+  assert.equal(result.capture.frames.length, 15);
+  assert.equal(result.trailingBytes, 0);
+});
+
+test('auto detection recognises a Chameleon sniff buffer', () => {
+  const bytes = Uint8Array.from([
+    ...packFrame([0x26], false, 7),
+    ...packFrame([0xde, 0xad, 0xbe, 0xef], true),
+  ]);
+  const result = Trace.loadTrace(bytes);
+
+  assert.equal(result.format, 'chameleon');
+  assert.equal(result.capture.frames.length, 2);
+  assert.deepEqual(Array.from(result.capture.frames[0].data), [0x26]);
+  assert.equal(result.capture.frames[1].isCardToReader, true);
+});
+
+test('trailing bytes are reported without changing the detected format', () => {
+  const clean = Trace.buildSampleTrace('emv');
+  const withTrailer = Uint8Array.from([...clean, 0xff, 0xff, 0xff]);
+  const result = Trace.loadTrace(withTrailer);
+
+  assert.equal(result.format, 'proxmark');
+  assert.equal(result.capture.frames.length, 18);
+  assert.equal(result.trailingBytes, 3);
+});
+
+test('empty input is rejected with a readable message', () => {
+  assert.throws(() => Trace.loadTrace(new Uint8Array(0)), /文件是空的/);
+});
+
+test('forcing a format overrides detection', () => {
+  const bytes = Trace.buildSampleTrace('mifare');
+  assert.equal(Trace.loadTrace(bytes, 'proxmark').format, 'proxmark');
+  // The same bytes are not a valid Chameleon buffer, and saying so is correct.
+  assert.throws(() => Trace.loadTrace(bytes, 'chameleon'), /没有解析出任何帧/);
+});
+
+// -------------------------------------------------------------------- text --
+
+test('parseHexInput accepts common separators and prefixes', () => {
+  assert.deepEqual(Array.from(Trace.parseHexInput('93 70 A1')), [0x93, 0x70, 0xa1]);
+  assert.deepEqual(Array.from(Trace.parseHexInput('9370a1')), [0x93, 0x70, 0xa1]);
+  assert.deepEqual(Array.from(Trace.parseHexInput('0x93, 0x70')), [0x93, 0x70]);
+  assert.deepEqual(
+    Array.from(Trace.parseHexInput('0000  93 70 A1  B2\n0004  C3')),
+    [0x00, 0x00, 0x93, 0x70, 0xa1, 0xb2, 0x00, 0x04, 0xc3]
+  );
+});
+
+test('parseHexInput rejects empty and odd length input', () => {
+  assert.throws(() => Trace.parseHexInput('   ,, '), /没有找到/);
+  assert.throws(() => Trace.parseHexInput('93 7'), /奇数/);
+});
+
+test('hex dump keeps offsets, hex and ascii aligned', () => {
+  const dump = Trace.buildHexDumpText(Uint8Array.from([0x41, 0x00, 0xff]));
+  const lines = dump.split('\n');
+
+  assert.equal(lines.length, 1);
+  assert.ok(dump.startsWith('0000  41 00 FF'));
+  assert.ok(dump.endsWith('|A..|'));
+});
+
+test('transcript lists every frame', () => {
+  const capture = Trace.buildSampleCapture('mifare');
+  const text = Trace.buildTranscriptText(capture, 'sample.trace');
+
+  assert.ok(text.includes('# source: sample.trace'));
+  assert.ok(text.includes('# frames: 15'));
+  assert.ok(text.includes('R>C'));
+  assert.ok(text.includes('REQA'));
+  assert.ok(text.split('\n').filter((line) => line.startsWith('#')).length > 15);
+});
+
+// ----------------------------------------------------------------- samples --
+
+test('MIFARE demo produces UID, auth and a recoverable nonce group', () => {
+  const capture = Trace.buildSampleCapture('mifare');
+  const summary = capture.summary;
+
+  assert.equal(summary.frameCount, 15);
+  assert.equal(summary.uid, 'a1 b2 c3 d4');
+  assert.equal(summary.ratsSeen, false);
+  assert.equal(summary.halted, true);
+  assert.equal(summary.authRequests.length, 1);
+  assert.equal(summary.authRequests[0].keyType, 'KeyA');
+  assert.equal(summary.authRequests[0].block, 0x04);
+
+  assert.equal(capture.nonceGroups.length, 1);
+  const group = capture.nonceGroups[0];
+  assert.equal(group.canRecover, true);
+  assert.equal(
+    HfSniff.buildMfkey64Command(group),
+    'mfkey64 A1B2C3D4 01020304 10111213 20212223 05060708'
+  );
+  assert.equal(
+    HfSniff.buildMfkey32Command(group),
+    'mfkey32v2 A1B2C3D4 01020304 10111213 20212223 05060708 30313233 40414243'
+  );
+});
+
+test('EMV demo produces AIDs, ATC, ARQC and decoded APDUs', () => {
+  const capture = Trace.buildSampleCapture('emv');
+  const summary = capture.summary;
+  const labels = capture.annotatedFrames.map((entry) => entry.label);
+
+  assert.equal(summary.frameCount, 18);
+  assert.equal(summary.uid, '04 a2 b3 c4');
+  assert.equal(summary.ratsSeen, true);
+  assert.equal(summary.arqcSeen, true);
+  assert.equal(summary.halted, true);
+  assert.equal(summary.atcLabel, 'ATC');
+  assert.equal(summary.aids.length, 2);
+  assert.ok(summary.aids[0].includes('PPSE'));
+  assert.ok(summary.aids[1].includes('Mastercard'));
+  assert.equal(capture.nonceGroups.length, 0);
+
+  assert.equal(labels[0], 'REQA');
+  assert.equal(labels[6], 'RATS  FSDI=8 CID=0');
+  assert.ok(labels[9].includes('SELECT AID'));
+  assert.equal(labels[11], 'GPO  (Get Processing Options)');
+  assert.equal(labels[13], 'GENERATE AC  requesting ARQC');
+  assert.ok(labels[15].includes('(ATC)'));
+  assert.equal(labels[17], 'HALT');
+});
+
+// ------------------------------------------------------------------ report --
+
+console.log('');
+if (failures.length === 0) {
+  console.log('All ' + passed + ' tests passed.');
+  process.exit(0);
+}
+
+console.log(passed + ' passed, ' + failures.length + ' failed:');
+for (const failure of failures) {
+  console.log('  - ' + failure.name);
+  if (failure.error && failure.error.stack) {
+    console.log(failure.error.stack.split('\n').slice(1, 4).join('\n'));
+  }
+}
+process.exit(1);

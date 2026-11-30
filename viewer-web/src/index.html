@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta
+      name="description"
+      content="离线解析 Chameleon Ultra / Proxmark3 的 HF 14A (ISO14443-A) 抓包：摘要、逐帧解码、随机数与 mfkey 命令、原始十六进制。"
+    />
+    <title>Chameleon Trace · HF 14A 抓包解析器</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header class="appbar">
+      <div class="brand">
+        <span class="logo" aria-hidden="true">◈</span>
+        <div class="brand-text">
+          <h1>Chameleon Trace</h1>
+          <p id="subtitle">HF 14A / ISO14443-A 抓包解析器</p>
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn primary" id="btn-open" type="button">打开文件</button>
+        <button class="btn" id="btn-paste" type="button">粘贴</button>
+        <button class="btn" id="btn-export" type="button" disabled>导出 .trace</button>
+        <label class="select">
+          <span>格式</span>
+          <select id="format">
+            <option value="auto">自动识别</option>
+            <option value="proxmark">Proxmark3 .trace</option>
+            <option value="chameleon">Chameleon 原始抓包</option>
+          </select>
+        </label>
+      </div>
+    </header>
+
+    <main>
+      <section id="view-empty" class="view">
+        <div class="empty-card">
+          <span class="glyph" aria-hidden="true">◈</span>
+          <h2>Chameleon Trace 解析器</h2>
+          <p class="lead">
+            离线解析 HF 14A（ISO14443-A）抓包：摘要、逐帧协议解码、随机数与 mfkey 命令、原始十六进制。
+          </p>
+          <div class="empty-actions">
+            <button class="btn primary big" id="btn-open-2" type="button">
+              打开 .trace 文件
+            </button>
+            <button class="btn big" id="btn-paste-2" type="button">粘贴十六进制</button>
+            <button class="btn big" id="btn-sample-mifare" type="button">
+              示例：MIFARE 认证
+            </button>
+            <button class="btn big" id="btn-sample-emv" type="button">
+              示例：EMV 选卡
+            </button>
+          </div>
+          <ul class="facts">
+            <li>
+              <b>支持格式</b>：Proxmark3 <code>.trace</code>（ChameleonUltraGUI 保存的就是这个格式）、Chameleon
+              Ultra 固件返回的原始 sniff 缓冲区、以及粘贴的十六进制。
+            </li>
+            <li><b>拖放</b>：把 <code>.trace</code> 文件直接拖进这个页面也可以。</li>
+            <li>
+              <b>来源</b>：解析代码提取自 ChameleonUltraGUI（GPL-3.0），纯本地运行，不需要连接任何设备、不联网。
+            </li>
+          </ul>
+        </div>
+      </section>
+
+      <section id="view-loaded" class="view" hidden>
+        <div class="sourcebar" id="sourcebar"></div>
+        <nav class="tabs" id="tabs" role="tablist">
+          <button class="tab active" data-tab="summary" role="tab" type="button">摘要</button>
+          <button class="tab" data-tab="frames" role="tab" type="button">帧</button>
+          <button class="tab" data-tab="nonces" role="tab" type="button">随机数</button>
+          <button class="tab" data-tab="raw" role="tab" type="button">原始数据</button>
+        </nav>
+
+        <div class="panelwrap">
+          <div class="panel" id="panel-summary"></div>
+
+          <div class="panel" id="panel-frames" hidden>
+            <div class="toolbar">
+              <input
+                id="frame-search"
+                type="search"
+                placeholder="搜索十六进制或协议名，例如 AUTH / 9F36"
+                autocomplete="off"
+              />
+              <div class="chips" id="frame-dir">
+                <button class="chip active" data-dir="all" type="button">全部</button>
+                <button class="chip" data-dir="reader" type="button">读卡器 → 卡</button>
+                <button class="chip" data-dir="card" type="button">卡 → 读卡器</button>
+              </div>
+            </div>
+            <div id="frame-list" class="frame-list"></div>
+          </div>
+
+          <div class="panel" id="panel-nonces" hidden>
+            <div id="nonce-list"></div>
+          </div>
+
+          <div class="panel" id="panel-raw" hidden>
+            <div id="raw-body"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+    <dialog id="paste-dialog" class="dialog">
+      <form method="dialog">
+        <h2>粘贴十六进制</h2>
+        <p class="hint">支持空格、逗号、换行分隔，可带 0x 前缀。</p>
+        <textarea
+          id="paste-input"
+          rows="10"
+          spellcheck="false"
+          placeholder="93 70 A1 B2 C3 D4 04 ..."
+        ></textarea>
+        <div class="dialog-actions">
+          <button class="btn" id="paste-cancel" type="button">取消</button>
+          <button class="btn primary" id="paste-confirm" type="button">解析</button>
+        </div>
+      </form>
+    </dialog>
+
+    <input type="file" id="file-input" hidden />
+
+    <script src="hfsniff.js"></script>
+    <script src="trace.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>
