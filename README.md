@@ -20,7 +20,7 @@
 
 - **摘要**：帧数、读卡器/卡方向统计、UID、协议（ISO14443-A / ISO14443-4）、认证请求、应用 AID（Visa/Mastercard/PPSE…）、ATC、金额、ARQC/TC、是否 HALT。
 - **帧**：聊天式双向记录，每一帧显示方向、比特长度、十六进制和**协议解码**（REQA/ATQA/SAK/ANTICOLL/SELECT/RATS/HALT/AUTH/READ/WRITE/APDU/SW…）。可以按方向过滤、按十六进制或协议名搜索、单帧复制。
-- **随机数**：自动从认证流程里提取 NT/NR/AR，按 UID+块号+密钥类型分组，并生成可直接复制的 `mfkey64` / `mfkey32v2` 命令。
+- **随机数**：自动从认证流程里提取 NT/NR/AR，按 UID+块号+密钥类型分组，并生成可直接复制的 `mfkey64` / `mfkey32v2` 命令；也可以在本机直接解出密钥。
 - **原始数据**：带偏移和 ASCII 列的十六进制转储，可一键复制全部。
 
 另外：
@@ -190,7 +190,7 @@ ChameleonTrace/
 **有意去掉**（都与"解析"无关，去掉后才能变成独立应用）：
 
 - 设备通信层：串口 / BLE / protobuf / 命令码 / 固件能力检测；
-- mfkey32、mfkey64 的 **C 库 FFI**（原项目做法）——本应用改为纯 Dart 移植的 mfkey32v2，见第 11 节；
+- mfkey32、mfkey64 的 **C 库 FFI**（原项目做法）——本应用改为纯 Dart 移植的三种攻击，见第 11 节；
 - 多语言、主题切换、词典导入导出、卡模拟等其它功能。
 
 **故意保留的上游行为**（看起来像 bug，但为了"忠实提取"没有改）：
@@ -251,7 +251,7 @@ node viewer-web/tools/build.js     # 输出到 ../chameleon-trace-viewer.html
 ## 9. 已知限制
 
 - 不做实时抓包，只解析已有文件/数据。
-- 密钥恢复只实现 mfkey32v2（两次认证、同一把钥匙、不同 NT）。hardnested / staticnested / mfkey64 没有移植——mfkey64 需要的 `{at}` 目前不在解析结果里。
+- 密钥恢复只移植了 mfkey32v2 / mfkey32 / mfkey64 三种；hardnested / staticnested 属于主动攻击，没有实现。
 - 解一次密钥约 1–3 秒（会放到后台 isolate 里算，界面不卡）。
 - 帧的时间戳和时长字段解析了但没有展示（上游也没用这两个字段）。
 - 格式自动识别是启发式的：如果某个文件识别错了，在「格式」菜单里手动指定即可。
@@ -266,17 +266,21 @@ node viewer-web/tools/build.js     # 输出到 ../chameleon-trace-viewer.html
 
 ---
 
-## 11. 密钥恢复（mfkey32v2，新增）
+## 11. 密钥恢复（mfkey32v2 / mfkey32 / mfkey64）
 
 「随机数」页每个分组下面多了 **解出密钥** 按钮：
 
 ![解出密钥](docs/shot-decrypt.png)
 
 
-- 需要**同一把钥匙的两次认证**（同一个 UID、同一个块、同一把 KeyA/KeyB，但两次的 NT 不同）。抓到更多次也无所谓，程序会自动两两尝试。
-- 结果是 48 位 MIFARE Classic 密钥（12 位十六进制），并且**用第二次认证的密钥流反算校验过**，不是猜的。
-- 计算在本机完成：Flutter 版放在后台 isolate，网页版先让界面画出「正在计算…」再算，通常 1–3 秒。
-- 找不到时会提示"两次认证可能不是同一把钥匙"。
+- 三种情况都能自动处理，界面上会**标注用了哪个算法**：
+  1. **mfkey32v2** —— 两次认证、同一把钥匙、两个不同的 NT（被动嗅探最常见）；
+  2. **mfkey32** —— 同一个 NT、两组不同的 `{nr}/{ar}`；
+  3. **mfkey64** —— 一次完整认证，需要标签的加密应答 `{at}`（解析器会自动从认证后那 4 字节帧里取）。
+- 抓到更多次认证也无所谓，程序会两两尝试。
+- 结果是 48 位 MIFARE Classic 密钥（12 位十六进制），并且**用抓包数据反算校验过**，不是猜的。
+- 计算在本机完成：Flutter 版放在后台 isolate，网页版先让界面画出「正在计算…」再算。实测 mfkey32v2 ≈0.7 s、mfkey32 ≈0.9 s、mfkey64 ≈0.25 s。
+- 找不到时会提示抓包不完整或不是同一把钥匙。
 
 实现说明：
 
@@ -288,6 +292,6 @@ node viewer-web/tools/build.js     # 输出到 ../chameleon-trace-viewer.html
 
 ## 12. 主题与屏幕常亮（新增）
 
-- 顶栏两个开关：**浅色/深色**、**屏幕常亮**。
-- 两个开关都会**记住**：Flutter 版用 `shared_preferences`，网页版用 `localStorage`，下次打开保持上次的状态。
+- 顶栏只有四个控件：**打开文件 / 主题 / 屏幕常亮 / 格式**（导出 .trace 移到了「原始数据」页底部）。
+- 主题和常亮都会**记住**：Flutter 版用 `shared_preferences`，网页版用 `localStorage`，下次打开保持上次的状态（主题默认「跟随系统」）。
 - 屏幕常亮的实现：Flutter 用 `wakelock_plus`（Android 的 WakeLock / Windows 的保持显示）；网页版用浏览器的 Screen Wake Lock API——它要求 **https 或 localhost**，直接双击 `file://` 打开时浏览器不允许，会提示一次。

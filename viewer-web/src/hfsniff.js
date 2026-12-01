@@ -537,6 +537,14 @@
         continue;
       }
 
+      // The tag answers a complete authentication with {at} (4 bytes), which
+      // is what mfkey64 needs.
+      var atFrame = index + 3 < frames.length ? frames[index + 3] : null;
+      var at =
+        atFrame && atFrame.isCardToReader && atFrame.data.length === 4
+          ? bytesToInt(atFrame.data)
+          : null;
+
       nonces.push({
         uid: uidHex,
         block: data[1],
@@ -544,6 +552,7 @@
         nt: bytesToInt(ntFrame.data),
         nr: bytesToInt(nrArFrame.data.slice(0, 4)),
         ar: bytesToInt(nrArFrame.data.slice(4, 8)),
+        at: at,
       });
     }
 
@@ -577,6 +586,22 @@
   }
 
   function buildMfkey64Command(group) {
+    var head = group.exchanges[0];
+    if (head.at !== null && head.at !== undefined) {
+      // Classic mfkey64: uid nt {nr} {ar} {at}
+      return (
+        'mfkey64 ' +
+        group.uid +
+        ' ' +
+        u32Hex(head.nt) +
+        ' ' +
+        u32Hex(head.nr) +
+        ' ' +
+        u32Hex(head.ar) +
+        ' ' +
+        u32Hex(head.at)
+      );
+    }
     if (!group.canRecover) {
       var single = group.exchanges[0];
       return (

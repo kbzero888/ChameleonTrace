@@ -405,6 +405,115 @@
     return out;
   }
 
+
+  // ------------------------------------------------------- lfsr_recovery64 --
+
+  var S1 = [0x62141, 0x310a0, 0x18850, 0x0c428, 0x06214, 0x0310a, 0x85e30,
+    0xc69ad, 0x634d6, 0xb5cde, 0xde8da, 0x6f46d, 0xb3c83, 0x59e41, 0xa8995,
+    0xd027f, 0x6813f, 0x3409f, 0x9e6fa];
+  var S2 = [0x3a557b00, 0x5d2abd80, 0x2e955ec0, 0x174aaf60, 0x0ba557b0,
+    0x05d2abd8, 0x0449de68, 0x048464b0, 0x42423258, 0x278192a8, 0x156042d0,
+    0x0ab02168, 0x43f89b30, 0x61fc4d98, 0x765ead48, 0x7d8fdd20, 0x7ec7ee90,
+    0x7f63f748, 0x79117020];
+  var T1 = [0x4f37d, 0x279be, 0x97a6a, 0x4bd35, 0x25e9a, 0x12f4d, 0x097a6,
+    0x80d66, 0xc4006, 0x62003, 0xb56b4, 0x5ab5a, 0xa9318, 0xd0f39, 0x6879c,
+    0xb057b, 0x582bd, 0x2c15e, 0x160af, 0x8f6e2, 0xc3dc4, 0xe5857, 0x72c2b,
+    0x39615, 0x98dbf, 0xc806a, 0xe0680, 0x70340, 0x381a0, 0x98665, 0x4c332,
+    0xa272c];
+  var T2 = [0x3c88b810, 0x5e445c08, 0x2982a580, 0x14c152c0, 0x4a60a960,
+    0x253054b0, 0x52982a58, 0x2fec9ea8, 0x1156c4d0, 0x08ab6268, 0x42f53ab0,
+    0x217a9d58, 0x161dc528, 0x0dae6910, 0x46d73488, 0x25cb11c0, 0x52e588e0,
+    0x6972c470, 0x34b96238, 0x5cfc3a98, 0x28de96c8, 0x12cfc0e0, 0x4967e070,
+    0x64b3f038, 0x74f97398, 0x7cdc3248, 0x38ce92a0, 0x1c674950, 0x0e33a4a8,
+    0x01b959d0, 0x40dcace8, 0x26ceddf0];
+  var C1 = [0x846b5, 0x4235a, 0x211ad];
+  var C2 = [0x1a822e0, 0x21a822e0, 0x21a822e0];
+
+  /**
+   * Reverse 64 bits of keystream into candidate LFSR states.
+   * Direct port of crapto1's lfsr_recovery64 (the table based variant).
+   * Returns a flat array [odd0, even0, ...].
+   */
+  function lfsrRecovery64(ks2, ks3) {
+    var oks = new Uint8Array(32);
+    var eks = new Uint8Array(32);
+    var hi = new Uint8Array(32);
+    var table = new Uint32Array(1 << 16);
+    var states = [];
+    var low = 0;
+    var win = 0;
+    var i;
+    var j;
+
+    for (i = 30; i >= 0; i -= 2) {
+      oks[i >> 1] = bebit(ks2, i);
+      oks[16 + (i >> 1)] = bebit(ks3, i);
+    }
+    for (i = 31; i >= 0; i -= 2) {
+      eks[i >> 1] = bebit(ks2, i);
+      eks[16 + (i >> 1)] = bebit(ks3, i);
+    }
+
+    for (i = 0xfffff; i >= 0; --i) {
+      if (filter(i) !== oks[0]) {
+        continue;
+      }
+
+      var tail = 0;
+      table[0] = i;
+      for (j = 1; tail >= 0 && j < 29; ++j) {
+        tail = extendTable(table, 0, tail, oks[j], 0, 0, 0, false);
+      }
+      if (tail < 0) {
+        continue;
+      }
+
+      for (j = 0; j < 19; ++j) {
+        low = ((low << 1) | parity32(i & S1[j])) >>> 0;
+      }
+      for (j = 0; j < 32; ++j) {
+        hi[j] = parity32(i & T1[j]);
+      }
+
+      for (; tail >= 0; --tail) {
+        var v = table[tail];
+        var ok = true;
+
+        for (j = 0; j < 3; ++j) {
+          v = (v << 1) >>> 0;
+          v = (v | parity32((i & C1[j]) ^ (v & C2[j]))) >>> 0;
+          if (filter(v) !== oks[29 + j]) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) {
+          continue;
+        }
+
+        for (j = 0; j < 19; ++j) {
+          win = ((win << 1) | parity32(v & S2[j])) >>> 0;
+        }
+        win = (win ^ low) >>> 0;
+
+        for (j = 0; j < 32; ++j) {
+          win = ((win << 1) ^ hi[j] ^ parity32(v & T2[j])) >>> 0;
+          if (filter(win) !== eks[j]) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) {
+          continue;
+        }
+
+        v = ((v << 1) | parity32(LF_POLY_EVEN & v)) >>> 0;
+        states.push((v ^ parity32(LF_POLY_ODD & win)) >>> 0, win);
+      }
+    }
+
+    return states;
+  }
   // ---------------------------------------------------------------- attack --
 
   function toHex32(value) {
@@ -459,6 +568,155 @@
    * Re-runs one authentication forward to check a recovered key.
    * Returns the keystream that encrypts the tag response (ks2).
    */
+  /**
+   * mfkey32: one tag nonce, two different reader challenges/answers.
+   * Returns a BigInt key or null.
+   */
+  function recoverKey32(uid, nt, nr0Enc, ar0Enc, nr1Enc, ar1Enc) {
+    uid = uid >>> 0;
+    nt = nt >>> 0;
+    nr0Enc = nr0Enc >>> 0;
+    ar0Enc = ar0Enc >>> 0;
+    nr1Enc = nr1Enc >>> 0;
+    ar1Enc = ar1Enc >>> 0;
+
+    var p64 = prngSuccessor(nt, 64);
+    var ks2 = (ar0Enc ^ p64) >>> 0;
+    var states = lfsrRecovery32(ks2, 0);
+
+    for (var i = 0; i < states.length; i += 2) {
+      var s = { odd: states[i], even: states[i + 1] };
+
+      lfsrRollbackWord(s, 0, false);
+      lfsrRollbackWord(s, nr0Enc, true);
+      lfsrRollbackWord(s, (uid ^ nt) >>> 0, false);
+
+      var key = crypto1GetLfsr(s);
+
+      crypto1Word(s, (uid ^ nt) >>> 0, false);
+      crypto1Word(s, nr1Enc, true);
+      if (((crypto1Word(s, 0, false) ^ p64) >>> 0) === ar1Enc) {
+        return key;
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * mfkey64: one complete authentication, including the encrypted tag
+   * response {at}. Returns a BigInt key or null.
+   */
+  function recoverKey64(uid, nt, nrEnc, arEnc, atEnc) {
+    uid = uid >>> 0;
+    nt = nt >>> 0;
+    nrEnc = nrEnc >>> 0;
+    arEnc = arEnc >>> 0;
+    atEnc = atEnc >>> 0;
+
+    var p64 = prngSuccessor(nt, 64);
+    var ks2 = (arEnc ^ p64) >>> 0;
+    var ks3 = (atEnc ^ prngSuccessor(p64, 32)) >>> 0;
+
+    var states = lfsrRecovery64(ks2, ks3);
+
+    for (var i = 0; i < states.length; i += 2) {
+      var s = { odd: states[i], even: states[i + 1] };
+
+      lfsrRollbackWord(s, 0, false);
+      lfsrRollbackWord(s, 0, false);
+      lfsrRollbackWord(s, nrEnc, true);
+      lfsrRollbackWord(s, (uid ^ nt) >>> 0, false);
+
+      var key = crypto1GetLfsr(s);
+
+      // Verify instead of trusting the first candidate blindly.
+      var check = crypto1Init(key);
+      crypto1Word(check, (uid ^ nt) >>> 0, false);
+      crypto1Word(check, nrEnc, true);
+      if (crypto1Word(check, 0, false) !== ks2) {
+        continue;
+      }
+      if (crypto1Word(check, 0, false) !== ks3) {
+        continue;
+      }
+      return key;
+    }
+
+    return null;
+  }
+
+  /**
+   * Tries the three attacks in order of cost and returns
+   * `{ key, algorithm }`, or null.
+   *
+   * exchanges: [{ nt, nr, ar, at }] with `at` optional.
+   */
+  function recoverAny(uid, exchanges) {
+    var i;
+    var j;
+    var key;
+
+    // mfkey32v2: two different tag nonces (the normal sniffing case).
+    for (i = 0; i < exchanges.length; i++) {
+      for (j = i + 1; j < exchanges.length; j++) {
+        if (exchanges[i].nt === exchanges[j].nt) {
+          continue;
+        }
+        key = recoverKey(
+          uid,
+          exchanges[i].nt,
+          exchanges[i].nr,
+          exchanges[i].ar,
+          exchanges[j].nt,
+          exchanges[j].nr,
+          exchanges[j].ar
+        );
+        if (key !== null) {
+          return { key: key, algorithm: 'mfkey32v2' };
+        }
+      }
+    }
+
+    // mfkey32: same tag nonce, two different reader challenges.
+    for (i = 0; i < exchanges.length; i++) {
+      for (j = i + 1; j < exchanges.length; j++) {
+        if (exchanges[i].nt !== exchanges[j].nt) {
+          continue;
+        }
+        key = recoverKey32(
+          uid,
+          exchanges[i].nt,
+          exchanges[i].nr,
+          exchanges[i].ar,
+          exchanges[j].nr,
+          exchanges[j].ar
+        );
+        if (key !== null) {
+          return { key: key, algorithm: 'mfkey32' };
+        }
+      }
+    }
+
+    // mfkey64: one full authentication including the tag response.
+    for (i = 0; i < exchanges.length; i++) {
+      if (exchanges[i].at === null || exchanges[i].at === undefined) {
+        continue;
+      }
+      key = recoverKey64(
+        uid,
+        exchanges[i].nt,
+        exchanges[i].nr,
+        exchanges[i].ar,
+        exchanges[i].at
+      );
+      if (key !== null) {
+        return { key: key, algorithm: 'mfkey64' };
+      }
+    }
+
+    return null;
+  }
   function keystreamFor(key, uid, nt, nrEnc) {
     var s = crypto1Init(key);
     crypto1Word(s, ((uid >>> 0) ^ (nt >>> 0)) >>> 0, 0);
@@ -472,6 +730,10 @@
 
   return {
     recoverKey: recoverKey,
+    recoverKey32: recoverKey32,
+    recoverKey64: recoverKey64,
+    recoverAny: recoverAny,
+    lfsrRecovery64: lfsrRecovery64,
     keystreamFor: keystreamFor,
     formatKey: formatKey,
     prngSuccessor: prngSuccessor,

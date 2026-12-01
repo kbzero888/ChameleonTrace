@@ -140,20 +140,41 @@
     }
   }
 
+  var THEME_LABELS = { system: '跟随系统', light: '浅色', dark: '深色' };
+
+  function resolvedTheme(mode) {
+    if (mode === 'light' || mode === 'dark') {
+      return mode;
+    }
+    return window.matchMedia &&
+      window.matchMedia('(prefers-color-scheme: light)').matches
+      ? 'light'
+      : 'dark';
+  }
+
   function applyTheme(mode) {
-    state.theme = mode === 'light' ? 'light' : 'dark';
-    document.documentElement.dataset.theme = state.theme;
-    document.documentElement.style.colorScheme = state.theme;
+    state.theme =
+      mode === 'light' || mode === 'dark' ? mode : 'system';
+    var resolved = resolvedTheme(state.theme);
+    document.documentElement.dataset.theme = resolved;
+    document.documentElement.style.colorScheme = resolved;
 
     var button = $('btn-theme');
     if (button) {
-      button.textContent = state.theme === 'dark' ? '浅色' : '深色';
-      button.title =
-        state.theme === 'dark'
-          ? '切换到浅色主题（会记住）'
-          : '切换到深色主题（会记住）';
+      button.textContent = THEME_LABELS[state.theme];
+      button.title = '主题：' + THEME_LABELS[state.theme] + '（点击切换，会记住）';
     }
     writePref(PREF_THEME, state.theme);
+  }
+
+  function cycleTheme() {
+    applyTheme(
+      state.theme === 'system'
+        ? 'light'
+        : state.theme === 'light'
+          ? 'dark'
+          : 'system'
+    );
   }
 
   function updateAwakeButton() {
@@ -214,7 +235,6 @@
   function showLoaded(show) {
     $('view-empty').hidden = show;
     $('view-loaded').hidden = !show;
-    $('btn-export').disabled = !show;
   }
 
   function applyBytes(bytes, name) {
@@ -659,7 +679,7 @@
           esc(keyState.key) +
           '</code>' +
           copyButton(keyState.key, '复制密钥') +
-          '<p class="hint">已用第二次认证的密钥流校验通过</p>';
+          '<p class="hint">使用 ' + esc(keyState.algorithm) + ' 解出，并已用抓包数据反算校验</p>';
       } else {
         html += '<p class="error-text">' + esc(keyState.error) + '</p>';
       }
@@ -695,31 +715,23 @@
     renderNonces();
 
     window.setTimeout(function () {
-      var key = null;
+      var result = null;
       try {
-        for (var a = 0; a < group.exchanges.length && key === null; a++) {
-          for (var b = a + 1; b < group.exchanges.length && key === null; b++) {
-            var first = group.exchanges[a];
-            var second = group.exchanges[b];
-            key = Mfkey.recoverKey(
-              uid,
-              first.nt,
-              first.nr,
-              first.ar,
-              second.nt,
-              second.nr,
-              second.ar
-            );
-          }
-        }
+        result = Mfkey.recoverAny(uid, group.exchanges);
       } catch (error) {
-        key = null;
+        result = null;
       }
 
       state.keyResults[groupId] =
-        key === null
-          ? { error: '没能解出密钥：两次认证可能不是同一把钥匙，或抓包不完整。' }
-          : { key: Mfkey.formatKey(key) };
+        result === null
+          ? {
+              error:
+                '没能解出密钥：抓包可能不完整，或两次认证不是同一把钥匙。',
+            }
+          : {
+              key: Mfkey.formatKey(result.key),
+              algorithm: result.algorithm,
+            };
       renderNonces();
     }, 40);
   }
@@ -745,6 +757,7 @@
         '复制全部',
         'btn small'
       ) +
+      '<button class="btn small" type="button" data-export="1">导出 .trace</button>' +
       '</div>' +
       '<pre class="dump">' +
       esc(preview) +
@@ -826,7 +839,7 @@
   }
 
   function boot() {
-    applyTheme(readPref(PREF_THEME, 'dark'));
+    applyTheme(readPref(PREF_THEME, 'system'));
     state.awake = readPref(PREF_AWAKE, '0') === '1';
     updateAwakeButton();
     if (state.awake) {
@@ -851,11 +864,22 @@
       $('paste-dialog').close();
     });
 
-    $('btn-export').addEventListener('click', exportTrace);
 
-    $('btn-theme').addEventListener('click', function () {
-      applyTheme(state.theme === 'dark' ? 'light' : 'dark');
-    });
+
+    $('btn-theme').addEventListener('click', cycleTheme);
+    if (window.matchMedia) {
+      var schemeQuery = window.matchMedia('(prefers-color-scheme: light)');
+      var onSchemeChange = function () {
+        if (state.theme === 'system') {
+          applyTheme('system');
+        }
+      };
+      if (schemeQuery.addEventListener) {
+        schemeQuery.addEventListener('change', onSchemeChange);
+      } else if (schemeQuery.addListener) {
+        schemeQuery.addListener(onSchemeChange);
+      }
+    }
     $('btn-awake').addEventListener('click', function () {
       setAwake(!state.awake);
     });
@@ -903,6 +927,14 @@
     });
 
     document.addEventListener('click', function (event) {
+      var exportButton = event.target.closest
+        ? event.target.closest('[data-export]')
+        : null;
+      if (exportButton) {
+        exportTrace();
+        return;
+      }
+
       var recover = event.target.closest
         ? event.target.closest('[data-recover]')
         : null;

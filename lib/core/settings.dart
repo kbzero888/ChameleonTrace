@@ -10,7 +10,7 @@ class AppSettings extends ChangeNotifier {
   static const String _themeKey = 'chameleon_trace.theme';
   static const String _awakeKey = 'chameleon_trace.keep_awake';
 
-  ThemeMode _themeMode = ThemeMode.dark;
+  ThemeMode _themeMode = ThemeMode.system;
   bool _keepAwake = false;
 
   ThemeMode get themeMode => _themeMode;
@@ -18,6 +18,8 @@ class AppSettings extends ChangeNotifier {
   bool get keepAwake => _keepAwake;
 
   bool get isDark => _themeMode == ThemeMode.dark;
+
+  bool get isSystem => _themeMode == ThemeMode.system;
 
   /// Loads the saved values and re-applies the wake lock. Safe to call before
   /// `runApp`; any storage failure just keeps the defaults.
@@ -29,6 +31,8 @@ class AppSettings extends ChangeNotifier {
         _themeMode = ThemeMode.light;
       } else if (theme == 'dark') {
         _themeMode = ThemeMode.dark;
+      } else {
+        _themeMode = ThemeMode.system;
       }
       _keepAwake = prefs.getBool(_awakeKey) ?? false;
     } catch (_) {
@@ -38,10 +42,15 @@ class AppSettings extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> toggleTheme() async {
-    _themeMode = isDark ? ThemeMode.light : ThemeMode.dark;
+  /// Cycles 跟随系统 -> 浅色 -> 深色 -> 跟随系统.
+  Future<void> cycleTheme() async {
+    _themeMode = switch (_themeMode) {
+      ThemeMode.system => ThemeMode.light,
+      ThemeMode.light => ThemeMode.dark,
+      ThemeMode.dark => ThemeMode.system,
+    };
     notifyListeners();
-    await _persist(_themeKey, isDark ? 'dark' : 'light');
+    await _persist(_themeKey, _themeMode.name);
   }
 
   Future<void> setKeepAwake(bool value) async {

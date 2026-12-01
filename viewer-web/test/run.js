@@ -402,6 +402,18 @@ test('EMV demo produces AIDs, ATC, ARQC and decoded APDUs', () => {
   assert.equal(labels[17], 'HALT');
 });
 
+test('extractHf14aSniffNonces picks up the encrypted tag response {at}', () => {
+  const frames = [
+    frameOf([0x93, 0x70, 0x04, 0xa2, 0xb3, 0xc4, 0xd1]),
+    frameOf([0x60, 0x04]),
+    frameOf([0x01, 0x02, 0x03, 0x04], true),
+    frameOf([0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17]),
+    frameOf([0xaa, 0xbb, 0xcc, 0xdd], true),
+  ];
+  const nonces = HfSniff.extractHf14aSniffNonces(frames);
+  assert.equal(nonces.length, 1);
+  assert.equal(nonces[0].at, 0xaabbccdd);
+});
 // ------------------------------------------------------------ key recovery --
 
 test('prng_successor matches the reference vector', () => {
@@ -460,6 +472,52 @@ test('a synthetic capture round trips any key', () => {
   assert.equal(recovered, key);
 });
 
+test('mfkey64 recovers the documented key from one authentication', () => {
+  const key = Mfkey.recoverKey64(
+    0x14579f69,
+    0xce844261,
+    0xf8049ccb,
+    0x0525c84f,
+    0x9431cc40
+  );
+  assert.notEqual(key, null);
+  assert.equal(Mfkey.formatKey(key), '091E639CB715');
+});
+
+test('mfkey32 recovers a documented key from one nonce', () => {
+  const key = Mfkey.recoverKey32(
+    0x57da41da,
+    0x01200145,
+    0x7b70c62c,
+    0x909121f2,
+    0xf9206a8b,
+    0x908b8981
+  );
+  assert.notEqual(key, null);
+  assert.equal(Mfkey.formatKey(key), 'FFFFFFFFFFFF');
+});
+
+test('recoverAny reports which attack succeeded', () => {
+  const v2 = Mfkey.recoverAny(0x12345678, [
+    { nt: 0x1ad8df2b, nr: 0x1d316024, ar: 0x620ef048, at: null },
+    { nt: 0x30d6cb07, nr: 0xc52077e2, ar: 0x837ac61a, at: null },
+  ]);
+  assert.equal(v2.algorithm, 'mfkey32v2');
+  assert.equal(Mfkey.formatKey(v2.key), 'A0A1A2A3A4A5');
+
+  const m32 = Mfkey.recoverAny(0x57da41da, [
+    { nt: 0x01200145, nr: 0x7b70c62c, ar: 0x909121f2, at: null },
+    { nt: 0x01200145, nr: 0xf9206a8b, ar: 0x908b8981, at: null },
+  ]);
+  assert.equal(m32.algorithm, 'mfkey32');
+  assert.equal(Mfkey.formatKey(m32.key), 'FFFFFFFFFFFF');
+
+  const m64 = Mfkey.recoverAny(0x14579f69, [
+    { nt: 0xce844261, nr: 0xf8049ccb, ar: 0x0525c84f, at: 0x9431cc40 },
+  ]);
+  assert.equal(m64.algorithm, 'mfkey64');
+  assert.equal(Mfkey.formatKey(m64.key), '091E639CB715');
+});
 test('identical tag nonces are rejected', () => {
   assert.equal(
     Mfkey.recoverKey(1, 0x11223344, 1, 1, 0x11223344, 2, 2),

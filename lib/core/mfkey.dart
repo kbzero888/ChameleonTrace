@@ -515,25 +515,280 @@ int keystreamFor(int key, int uid, int nt, int nrEnc) {  final s = crypto1Init(k
 String formatKey(int key) =>
     key.toRadixString(16).padLeft(12, '0').toUpperCase();
 
-/// Tries every pair of exchanges in [triples] (`[nt, nr, ar, nt, nr, ar, ...]`)
-/// until one yields a key. Returns `null` when none does.
-int? recoverKeyFromExchanges(int uid, List<int> triples) {
-  final count = triples.length ~/ 3;
+/// A recovered key plus the attack that produced it.
+class MfkeyResult {
+  const MfkeyResult(this.key, this.algorithm);
+
+  final int key;
+
+  /// `mfkey32v2`, `mfkey32` or `mfkey64`.
+  final String algorithm;
+}
+
+// Tables of crapto1's lfsr_recovery64.
+const List<int> _s1 = <int>[
+  0x62141, 0x310A0, 0x18850, 0x0C428, 0x06214, 0x0310A, 0x85E30, 0xC69AD,
+  0x634D6, 0xB5CDE, 0xDE8DA, 0x6F46D, 0xB3C83, 0x59E41, 0xA8995, 0xD027F,
+  0x6813F, 0x3409F, 0x9E6FA,
+];
+const List<int> _s2 = <int>[
+  0x3A557B00, 0x5D2ABD80, 0x2E955EC0, 0x174AAF60, 0x0BA557B0, 0x05D2ABD8,
+  0x0449DE68, 0x048464B0, 0x42423258, 0x278192A8, 0x156042D0, 0x0AB02168,
+  0x43F89B30, 0x61FC4D98, 0x765EAD48, 0x7D8FDD20, 0x7EC7EE90, 0x7F63F748,
+  0x79117020,
+];
+const List<int> _t1 = <int>[
+  0x4F37D, 0x279BE, 0x97A6A, 0x4BD35, 0x25E9A, 0x12F4D, 0x097A6, 0x80D66,
+  0xC4006, 0x62003, 0xB56B4, 0x5AB5A, 0xA9318, 0xD0F39, 0x6879C, 0xB057B,
+  0x582BD, 0x2C15E, 0x160AF, 0x8F6E2, 0xC3DC4, 0xE5857, 0x72C2B, 0x39615,
+  0x98DBF, 0xC806A, 0xE0680, 0x70340, 0x381A0, 0x98665, 0x4C332, 0xA272C,
+];
+const List<int> _t2 = <int>[
+  0x3C88B810, 0x5E445C08, 0x2982A580, 0x14C152C0, 0x4A60A960, 0x253054B0,
+  0x52982A58, 0x2FEC9EA8, 0x1156C4D0, 0x08AB6268, 0x42F53AB0, 0x217A9D58,
+  0x161DC528, 0x0DAE6910, 0x46D73488, 0x25CB11C0, 0x52E588E0, 0x6972C470,
+  0x34B96238, 0x5CFC3A98, 0x28DE96C8, 0x12CFC0E0, 0x4967E070, 0x64B3F038,
+  0x74F97398, 0x7CDC3248, 0x38CE92A0, 0x1C674950, 0x0E33A4A8, 0x01B959D0,
+  0x40DCACE8, 0x26CEDDF0,
+];
+const List<int> _c1 = <int>[0x846B5, 0x4235A, 0x211AD];
+const List<int> _c2 = <int>[0x1A822E0, 0x21A822E0, 0x21A822E0];
+
+/// Reverse 64 bits of keystream into candidate LFSR states.
+/// Direct port of crapto1's `lfsr_recovery64`; returns `[odd, even, ...]`.
+List<int> lfsrRecovery64(int ks2, int ks3) {
+  ks2 &= _mask32;
+  ks3 &= _mask32;
+
+  final oks = Uint8List(32);
+  final eks = Uint8List(32);
+  final hi = Uint8List(32);
+  final table = Uint32List(1 << 16);
+  final states = <int>[];
+  var low = 0;
+  var win = 0;
+  int i;
+  int j;
+
+  for (i = 30; i >= 0; i -= 2) {
+    oks[i >> 1] = _bebit(ks2, i);
+    oks[16 + (i >> 1)] = _bebit(ks3, i);
+  }
+  for (i = 31; i >= 0; i -= 2) {
+    eks[i >> 1] = _bebit(ks2, i);
+    eks[16 + (i >> 1)] = _bebit(ks3, i);
+  }
+
+  for (i = 0xFFFFF; i >= 0; --i) {
+    if (_filter(i) != oks[0]) {
+      continue;
+    }
+
+    var tail = 0;
+    table[0] = i;
+    for (j = 1; tail >= 0 && j < 29; ++j) {
+      tail = _extendTable(table, 0, tail, oks[j], 0, 0, 0, false);
+    }
+    if (tail < 0) {
+      continue;
+    }
+
+    for (j = 0; j < 19; ++j) {
+      low = ((low << 1) | _parity32(i & _s1[j])) & _mask32;
+    }
+    for (j = 0; j < 32; ++j) {
+      hi[j] = _parity32(i & _t1[j]);
+    }
+
+    for (; tail >= 0; --tail) {
+      var v = table[tail];
+      var ok = true;
+
+      for (j = 0; j < 3; ++j) {
+        v = (v << 1) & _mask32;
+        v = (v | _parity32((i & _c1[j]) ^ (v & _c2[j]))) & _mask32;
+        if (_filter(v) != oks[29 + j]) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) {
+        continue;
+      }
+
+      for (j = 0; j < 19; ++j) {
+        win = ((win << 1) | _parity32(v & _s2[j])) & _mask32;
+      }
+      win = (win ^ low) & _mask32;
+
+      for (j = 0; j < 32; ++j) {
+        win = ((win << 1) ^ hi[j] ^ _parity32(v & _t2[j])) & _mask32;
+        if (_filter(win) != eks[j]) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) {
+        continue;
+      }
+
+      v = ((v << 1) | _parity32(_lfPolyEven & v)) & _mask32;
+      states.add((v ^ _parity32(_lfPolyOdd & win)) & _mask32);
+      states.add(win);
+    }
+  }
+
+  return states;
+}
+
+/// mfkey32: one tag nonce, two different reader challenges/answers.
+int? recoverKey32({
+  required int uid,
+  required int nt,
+  required int nr0Enc,
+  required int ar0Enc,
+  required int nr1Enc,
+  required int ar1Enc,
+}) {
+  uid &= _mask32;
+  nt &= _mask32;
+  nr0Enc &= _mask32;
+  ar0Enc &= _mask32;
+  nr1Enc &= _mask32;
+  ar1Enc &= _mask32;
+
+  final p64 = prngSuccessor(nt, 64);
+  final ks2 = (ar0Enc ^ p64) & _mask32;
+  final states = lfsrRecovery32(ks2, 0);
+
+  for (var i = 0; i < states.length; i += 2) {
+    final s = Crypto1State(states[i], states[i + 1]);
+
+    lfsrRollbackWord(s, 0, false);
+    lfsrRollbackWord(s, nr0Enc, true);
+    lfsrRollbackWord(s, (uid ^ nt) & _mask32, false);
+
+    final key = crypto1GetLfsr(s);
+
+    crypto1Word(s, (uid ^ nt) & _mask32, false);
+    crypto1Word(s, nr1Enc, true);
+    if (((crypto1Word(s, 0, false) ^ p64) & _mask32) == ar1Enc) {
+      return key;
+    }
+  }
+
+  return null;
+}
+
+/// mfkey64: one complete authentication including the encrypted tag response.
+int? recoverKey64({
+  required int uid,
+  required int nt,
+  required int nrEnc,
+  required int arEnc,
+  required int atEnc,
+}) {
+  uid &= _mask32;
+  nt &= _mask32;
+  nrEnc &= _mask32;
+  arEnc &= _mask32;
+  atEnc &= _mask32;
+
+  final p64 = prngSuccessor(nt, 64);
+  final ks2 = (arEnc ^ p64) & _mask32;
+  final ks3 = (atEnc ^ prngSuccessor(p64, 32)) & _mask32;
+
+  final states = lfsrRecovery64(ks2, ks3);
+
+  for (var i = 0; i < states.length; i += 2) {
+    final s = Crypto1State(states[i], states[i + 1]);
+
+    lfsrRollbackWord(s, 0, false);
+    lfsrRollbackWord(s, 0, false);
+    lfsrRollbackWord(s, nrEnc, true);
+    lfsrRollbackWord(s, (uid ^ nt) & _mask32, false);
+
+    final key = crypto1GetLfsr(s);
+
+    // Verify the candidate instead of trusting the first one blindly.
+    final check = crypto1Init(key);
+    crypto1Word(check, (uid ^ nt) & _mask32, false);
+    crypto1Word(check, nrEnc, true);
+    if (crypto1Word(check, 0, false) != ks2) {
+      continue;
+    }
+    if (crypto1Word(check, 0, false) != ks3) {
+      continue;
+    }
+    return key;
+  }
+
+  return null;
+}
+
+/// Tries the three attacks in order of cost.
+///
+/// [flat] holds four ints per authentication: `nt, nr, ar, at`, where `at` is
+/// `-1` when the trace did not capture the tag response. Kept primitive so the
+/// whole thing can run inside `Isolate.run`.
+MfkeyResult? recoverFromFlat(int uid, List<int> flat) {
+  final count = flat.length ~/ 4;
+
   for (var i = 0; i < count; i++) {
     for (var j = i + 1; j < count; j++) {
+      if (flat[i * 4] == flat[j * 4]) {
+        continue;
+      }
       final key = recoverKey(
         uid: uid,
-        nt0: triples[i * 3],
-        nr0Enc: triples[i * 3 + 1],
-        ar0Enc: triples[i * 3 + 2],
-        nt1: triples[j * 3],
-        nr1Enc: triples[j * 3 + 1],
-        ar1Enc: triples[j * 3 + 2],
+        nt0: flat[i * 4],
+        nr0Enc: flat[i * 4 + 1],
+        ar0Enc: flat[i * 4 + 2],
+        nt1: flat[j * 4],
+        nr1Enc: flat[j * 4 + 1],
+        ar1Enc: flat[j * 4 + 2],
       );
       if (key != null) {
-        return key;
+        return MfkeyResult(key, 'mfkey32v2');
       }
     }
   }
+
+  for (var i = 0; i < count; i++) {
+    for (var j = i + 1; j < count; j++) {
+      if (flat[i * 4] != flat[j * 4]) {
+        continue;
+      }
+      final key = recoverKey32(
+        uid: uid,
+        nt: flat[i * 4],
+        nr0Enc: flat[i * 4 + 1],
+        ar0Enc: flat[i * 4 + 2],
+        nr1Enc: flat[j * 4 + 1],
+        ar1Enc: flat[j * 4 + 2],
+      );
+      if (key != null) {
+        return MfkeyResult(key, 'mfkey32');
+      }
+    }
+  }
+
+  for (var i = 0; i < count; i++) {
+    final at = flat[i * 4 + 3];
+    if (at < 0) {
+      continue;
+    }
+    final key = recoverKey64(
+      uid: uid,
+      nt: flat[i * 4],
+      nrEnc: flat[i * 4 + 1],
+      arEnc: flat[i * 4 + 2],
+      atEnc: at,
+    );
+    if (key != null) {
+      return MfkeyResult(key, 'mfkey64');
+    }
+  }
+
   return null;
 }

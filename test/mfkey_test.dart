@@ -52,6 +52,56 @@ void main() {
     expect(formatKey(key!), 'FFFFFFFFFFFF');
   });
 
+  test('mfkey64 recovers the documented key from one authentication', () {
+    final key = recoverKey64(
+      uid: 0x14579F69,
+      nt: 0xCE844261,
+      nrEnc: 0xF8049CCB,
+      arEnc: 0x0525C84F,
+      atEnc: 0x9431CC40,
+    );
+
+    expect(key, isNotNull);
+    expect(formatKey(key!), '091E639CB715');
+  });
+
+  test('mfkey32 recovers a documented key from one nonce', () {
+    final key = recoverKey32(
+      uid: 0x57DA41DA,
+      nt: 0x01200145,
+      nr0Enc: 0x7B70C62C,
+      ar0Enc: 0x909121F2,
+      nr1Enc: 0xF9206A8B,
+      ar1Enc: 0x908B8981,
+    );
+
+    expect(key, isNotNull);
+    expect(formatKey(key!), 'FFFFFFFFFFFF');
+  });
+
+  test('recoverFromFlat reports which attack succeeded', () {
+    final v2 = recoverFromFlat(0x12345678, <int>[
+      0x1AD8DF2B, 0x1D316024, 0x620EF048, -1, //
+      0x30D6CB07, 0xC52077E2, 0x837AC61A, -1,
+    ]);
+    expect(v2, isNotNull);
+    expect(v2!.algorithm, 'mfkey32v2');
+    expect(formatKey(v2.key), 'A0A1A2A3A4A5');
+
+    final m32 = recoverFromFlat(0x57DA41DA, <int>[
+      0x01200145, 0x7B70C62C, 0x909121F2, -1, //
+      0x01200145, 0xF9206A8B, 0x908B8981, -1,
+    ]);
+    expect(m32, isNotNull);
+    expect(m32!.algorithm, 'mfkey32');
+
+    final m64 = recoverFromFlat(0x14579F69, <int>[
+      0xCE844261, 0xF8049CCB, 0x0525C84F, 0x9431CC40,
+    ]);
+    expect(m64, isNotNull);
+    expect(m64!.algorithm, 'mfkey64');
+    expect(formatKey(m64.key), '091E639CB715');
+  });
   test('a synthetic capture round trips any key', () {
     const key = 0xA0B1C2D3E4F5;
     const uid = 0xDEADBEEF;

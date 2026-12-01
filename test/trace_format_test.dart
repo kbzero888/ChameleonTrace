@@ -131,18 +131,21 @@ void main() {
 
   test('MIFARE demo can be decrypted with mfkey32v2', () {
     final group = buildSampleCapture(SampleTrace.mifareClassic).nonceGroups.single;
-    final triples = <int>[];
+    final flat = <int>[];
     for (final exchange in group.exchanges) {
-      triples.addAll(<int>[exchange.nt, exchange.nr, exchange.ar]);
+      flat.addAll(<int>[
+        exchange.nt,
+        exchange.nr,
+        exchange.ar,
+        exchange.at ?? -1,
+      ]);
     }
 
-    final key = recoverKeyFromExchanges(
-      int.parse(group.uid, radix: 16),
-      triples,
-    );
+    final result = recoverFromFlat(int.parse(group.uid, radix: 16), flat);
 
-    expect(key, isNotNull);
-    expect(formatKey(key!), 'FFFFFFFFFFFF');
+    expect(result, isNotNull);
+    expect(result!.algorithm, 'mfkey32v2');
+    expect(formatKey(result.key), 'FFFFFFFFFFFF');
   });
 
   test('EMV demo capture produces AIDs, ATC, ARQC and decoded APDUs', () {

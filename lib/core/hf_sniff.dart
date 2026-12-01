@@ -104,6 +104,10 @@ class HfSniffNonceExchange {
   final int nr;
   final int ar;
 
+  /// Encrypted tag response ({at}) of the same authentication, when the trace
+  /// contains it. Required by mfkey64.
+  final int? at;
+
   const HfSniffNonceExchange({
     required this.uid,
     required this.block,
@@ -111,6 +115,7 @@ class HfSniffNonceExchange {
     required this.nt,
     required this.nr,
     required this.ar,
+    this.at,
   });
 
   String get ntHex => _u32Hex(nt);
@@ -525,6 +530,14 @@ List<HfSniffNonceExchange> extractHf14aSniffNonces(List<HfSniffFrame> frames) {
       continue;
     }
 
+    // The tag finishes a complete authentication with {at} (4 bytes).
+    final atFrame = index + 3 < frames.length ? frames[index + 3] : null;
+    final at = atFrame != null &&
+            atFrame.isCardToReader &&
+            atFrame.data.length == 4
+        ? _bytesToInt(atFrame.data)
+        : null;
+
     nonces.add(HfSniffNonceExchange(
       uid: uidHex,
       block: data[1],
@@ -532,6 +545,7 @@ List<HfSniffNonceExchange> extractHf14aSniffNonces(List<HfSniffFrame> frames) {
       nt: _bytesToInt(ntFrame.data),
       nr: _bytesToInt(Uint8List.fromList(nrArFrame.data.sublist(0, 4))),
       ar: _bytesToInt(Uint8List.fromList(nrArFrame.data.sublist(4, 8))),
+      at: at,
     ));
   }
 
@@ -559,6 +573,14 @@ List<HfSniffNonceGroup> groupHf14aSniffNonces(
 }
 
 String buildMfkey64Command(HfSniffNonceGroup group) {
+  final head = group.exchanges.first;
+
+  // Classic mfkey64 needs the encrypted tag response: uid nt {nr} {ar} {at}.
+  if (head.at != null) {
+    return 'mfkey64 ${group.uid} ${head.ntHex} ${head.nrHex} ${head.arHex} '
+        '${_u32Hex(head.at!)}';
+  }
+
   if (!group.canRecover) {
     final nonce = group.exchanges.first;
     return 'mfkey64 ${group.uid} ${nonce.ntHex} ${nonce.nrHex} ${nonce.arHex} <nt2>';

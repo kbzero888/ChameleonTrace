@@ -296,30 +296,21 @@ class _TracePageState extends State<TracePage>
                 icon: const Icon(Icons.folder_open_outlined),
               ),
               IconButton(
-                tooltip: widget.settings.isDark ? '切换到浅色主题' : '切换到深色主题',
-                onPressed: widget.settings.toggleTheme,
-                icon: Icon(
-                  widget.settings.isDark
-                      ? Icons.light_mode_outlined
-                      : Icons.dark_mode_outlined,
-                ),
+                tooltip: _themeTooltip(),
+                onPressed: widget.settings.cycleTheme,
+                icon: Icon(_themeIcon()),
               ),
               IconButton(
                 tooltip: widget.settings.keepAwake ? '屏幕常亮：已开启' : '屏幕常亮：已关闭',
                 onPressed: _toggleKeepAwake,
                 icon: Icon(
                   widget.settings.keepAwake
-                      ? Icons.wb_sunny
-                      : Icons.wb_sunny_outlined,
+                      ? Icons.flash_on
+                      : Icons.flash_off,
                   color: widget.settings.keepAwake
                       ? Theme.of(context).colorScheme.primary
                       : null,
                 ),
-              ),
-              IconButton(
-                tooltip: '导出 .trace',
-                onPressed: capture == null ? null : _exportTrace,
-                icon: const Icon(Icons.ios_share),
               ),
               PopupMenuButton<TraceFormat>(
                 tooltip: '输入格式',
@@ -853,6 +844,7 @@ class _TracePageState extends State<TracePage>
 
     if (state.key != null) {
       final key = formatKey(state.key!);
+      final algorithm = state.algorithm;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -877,7 +869,9 @@ class _TracePageState extends State<TracePage>
             ],
           ),
           Text(
-            '已用第二次认证的密钥流校验通过',
+            algorithm == null
+                ? '已用抓包数据反算校验'
+                : '使用 $algorithm 解出，并已用抓包数据反算校验',
             style: theme.textTheme.bodySmall,
           ),
         ],
@@ -911,30 +905,35 @@ class _TracePageState extends State<TracePage>
       return;
     }
 
-    final triples = <int>[];
+    final flat = <int>[];
     for (final exchange in group.exchanges) {
-      triples.addAll(<int>[exchange.nt, exchange.nr, exchange.ar]);
+      flat.addAll(<int>[
+        exchange.nt,
+        exchange.nr,
+        exchange.ar,
+        exchange.at ?? -1,
+      ]);
     }
 
     setState(() => _keyStates[group.id] = const _KeyState(loading: true));
 
-    int? key;
+    MfkeyResult? result;
     try {
       // Run off the UI thread: the search takes a moment.
-      key = await Isolate.run(() => recoverKeyFromExchanges(uid, triples));
+      result = await Isolate.run(() => recoverFromFlat(uid, flat));
     } catch (error) {
-      key = null;
+      result = null;
     }
 
     if (!mounted) {
       return;
     }
     setState(() {
-      _keyStates[group.id] = key == null
+      _keyStates[group.id] = result == null
           ? const _KeyState(
-              error: '没能解出密钥：两次认证可能不是同一把钥匙，或抓包不完整。',
+              error: '没能解出密钥：抓包可能不完整，或两次认证不是同一把钥匙。',
             )
-          : _KeyState(key: key);
+          : _KeyState(key: result.key, algorithm: result.algorithm);
     });
   }
 
@@ -1009,16 +1008,38 @@ class _TracePageState extends State<TracePage>
           padding: const EdgeInsets.all(12),
           child: MonoBlock(dump, small: true),
         ),
+        const SizedBox(height: 12),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: OutlinedButton.icon(
+            onPressed: _exportTrace,
+            icon: const Icon(Icons.ios_share, size: 18),
+            label: const Text('导出 .trace'),
+          ),
+        ),
       ],
     );
   }
+
+  IconData _themeIcon() => switch (widget.settings.themeMode) {
+        ThemeMode.light => Icons.light_mode_outlined,
+        ThemeMode.dark => Icons.dark_mode_outlined,
+        ThemeMode.system => Icons.brightness_auto_outlined,
+      };
+
+  String _themeTooltip() => switch (widget.settings.themeMode) {
+        ThemeMode.light => '主题：浅色（点击切换）',
+        ThemeMode.dark => '主题：深色（点击切换）',
+        ThemeMode.system => '主题：跟随系统（点击切换）',
+      };
 }
 
 /// Result of one key-recovery attempt for a nonce group.
 class _KeyState {
-  const _KeyState({this.loading = false, this.key, this.error});
+  const _KeyState({this.loading = false, this.key, this.algorithm, this.error});
 
   final bool loading;
   final int? key;
+  final String? algorithm;
   final String? error;
 }
