@@ -1,4 +1,5 @@
 import 'package:chameleon_trace/core/samples.dart';
+import 'package:chameleon_trace/core/settings.dart';
 import 'package:chameleon_trace/ui/trace_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -6,7 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   testWidgets('empty state offers file, paste and demo actions',
       (tester) async {
-    await tester.pumpWidget(const MaterialApp(home: TracePage()));
+    await tester.pumpWidget(MaterialApp(home: TracePage(settings: AppSettings())));
     await tester.pumpAndSettle();
 
     expect(find.text('Chameleon Trace 解析器'), findsOneWidget);
@@ -20,6 +21,7 @@ void main() {
     await tester.pumpWidget(
       MaterialApp(
         home: TracePage(
+          settings: AppSettings(),
           initialBytes: buildSampleTrace(SampleTrace.mifareClassic),
           initialName: 'sample.trace',
         ),

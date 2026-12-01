@@ -401,7 +401,7 @@ List<int> lfsrRecovery32(int ks2, int inWord) {
 
   var oks = 0;
   var eks = 0;
-  var i;
+  var i = 0;
 
   for (i = 31; i >= 0; i -= 2) {
     oks = ((oks << 1) | _bebit(ks2, i)) & _mask32;
@@ -505,8 +505,7 @@ int? recoverKey({
 
 /// Re-runs one authentication forward, returning the keystream that encrypts
 /// the tag response. Used to double check a recovered key.
-int keystreamFor(int key, int uid, int nt, int nrEnc) {
-  final s = crypto1Init(key);
+int keystreamFor(int key, int uid, int nt, int nrEnc) {  final s = crypto1Init(key);
   crypto1Word(s, ((uid & _mask32) ^ (nt & _mask32)) & _mask32, false);
   crypto1Word(s, nrEnc & _mask32, true);
   return crypto1Word(s, 0, false);
@@ -515,3 +514,26 @@ int keystreamFor(int key, int uid, int nt, int nrEnc) {
 /// `091E639CB715` style formatting.
 String formatKey(int key) =>
     key.toRadixString(16).padLeft(12, '0').toUpperCase();
+
+/// Tries every pair of exchanges in [triples] (`[nt, nr, ar, nt, nr, ar, ...]`)
+/// until one yields a key. Returns `null` when none does.
+int? recoverKeyFromExchanges(int uid, List<int> triples) {
+  final count = triples.length ~/ 3;
+  for (var i = 0; i < count; i++) {
+    for (var j = i + 1; j < count; j++) {
+      final key = recoverKey(
+        uid: uid,
+        nt0: triples[i * 3],
+        nr0Enc: triples[i * 3 + 1],
+        ar0Enc: triples[i * 3 + 2],
+        nt1: triples[j * 3],
+        nr1Enc: triples[j * 3 + 1],
+        ar1Enc: triples[j * 3 + 2],
+      );
+      if (key != null) {
+        return key;
+      }
+    }
+  }
+  return null;
+}

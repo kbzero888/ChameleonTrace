@@ -24,6 +24,9 @@
     query: '',
     dir: 'all',
     frameLimit: 400,
+    theme: 'dark',
+    awake: false,
+    keyResults: {},
   };
 
   // Buttons rendered through innerHTML cannot capture closures, so every copy
@@ -113,6 +116,99 @@
     }
   }
 
+  // -------------------------------------------------------------- settings --
+
+  var PREF_THEME = 'chameleon_trace.theme';
+  var PREF_AWAKE = 'chameleon_trace.keep_awake';
+  var wakeLock = null;
+  var Mfkey = window.Mfkey;
+
+  function readPref(key, fallback) {
+    try {
+      var value = window.localStorage.getItem(key);
+      return value === null ? fallback : value;
+    } catch (error) {
+      return fallback;
+    }
+  }
+
+  function writePref(key, value) {
+    try {
+      window.localStorage.setItem(key, value);
+    } catch (error) {
+      // Private mode or disabled storage: the session still works.
+    }
+  }
+
+  function applyTheme(mode) {
+    state.theme = mode === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = state.theme;
+    document.documentElement.style.colorScheme = state.theme;
+
+    var button = $('btn-theme');
+    if (button) {
+      button.textContent = state.theme === 'dark' ? '浅色' : '深色';
+      button.title =
+        state.theme === 'dark'
+          ? '切换到浅色主题（会记住）'
+          : '切换到深色主题（会记住）';
+    }
+    writePref(PREF_THEME, state.theme);
+  }
+
+  function updateAwakeButton() {
+    var button = $('btn-awake');
+    if (!button) {
+      return;
+    }
+    button.textContent = state.awake ? '常亮：开' : '常亮：关';
+    button.classList.toggle('active', state.awake);
+  }
+
+  function requestWakeLock() {
+    if (!('wakeLock' in navigator)) {
+      return Promise.resolve(false);
+    }
+    return navigator.wakeLock
+      .request('screen')
+      .then(function (lock) {
+        wakeLock = lock;
+        lock.addEventListener('release', function () {
+          wakeLock = null;
+        });
+        return true;
+      })
+      .catch(function () {
+        return false;
+      });
+  }
+
+  function setAwake(enabled, silent) {
+    state.awake = !!enabled;
+
+    if (state.awake) {
+      return requestWakeLock().then(function (ok) {
+        if (!ok) {
+          state.awake = false;
+          if (!silent) {
+            toast('这个环境不支持屏幕常亮（用 https 或 localhost 打开才可用）');
+          }
+        }
+        writePref(PREF_AWAKE, state.awake ? '1' : '0');
+        updateAwakeButton();
+      });
+    }
+
+    var pending = wakeLock
+      ? wakeLock.release().catch(function () {})
+      : Promise.resolve();
+    return pending.then(function () {
+      wakeLock = null;
+      writePref(PREF_AWAKE, '0');
+      updateAwakeButton();
+    });
+  }
+
   // ------------------------------------------------------------------ state --
 
   function showLoaded(show) {
@@ -131,6 +227,7 @@
       state.frameLimit = 400;
       state.query = '';
       state.dir = 'all';
+      state.keyResults = {};
       $('frame-search').value = '';
       setDirection('all');
       showLoaded(true);
@@ -226,12 +323,6 @@
         result.trailingBytes +
         ' 字节未使用</span>';
     }
-    html += copyButton(
-      CT.buildTranscriptText(capture, state.name),
-      '把整份解析结果复制为文本报告',
-      '复制文本报告',
-      'btn small'
-    );
 
     $('sourcebar').innerHTML = html;
   }
@@ -507,6 +598,7 @@
 
     for (var g = 0; g < groups.length; g++) {
       var item = groups[g];
+      var keyState = state.keyResults[item.id];
       var mfkey64 = HF.buildMfkey64Command(item);
       var mfkey32 = item.canRecover ? HF.buildMfkey32Command(item) : '';
 
@@ -549,10 +641,87 @@
           '</div>';
       }
 
+      html += '<div class="key-row">';
+      if (!item.canRecover) {
+        html +=
+          '<p class="hint">需要同一把钥匙的两次认证（两组不同 NT）才能解出密钥。</p>';
+      } else if (!keyState) {
+        html +=
+          '<button class="btn small primary" type="button" data-recover="' +
+          esc(item.id) +
+          '">解出密钥</button>' +
+          '<span class="hint">在本机计算，约 1–3 秒</span>';
+      } else if (keyState.loading) {
+        html += '<span class="spinner"></span><span class="hint">正在计算…</span>';
+      } else if (keyState.key) {
+        html +=
+          '<span class="key-label">密钥</span><code class="key-value">' +
+          esc(keyState.key) +
+          '</code>' +
+          copyButton(keyState.key, '复制密钥') +
+          '<p class="hint">已用第二次认证的密钥流校验通过</p>';
+      } else {
+        html += '<p class="error-text">' + esc(keyState.error) + '</p>';
+      }
+      html += '</div>';
+
       html += '</section>';
     }
 
     $('nonce-list').innerHTML = html;
+  }
+
+  /** Runs mfkey32v2 for one nonce group, without blocking the first paint. */
+  function recoverGroup(groupId) {
+    var groups = state.capture ? state.capture.nonceGroups : [];
+    var group = null;
+    for (var i = 0; i < groups.length; i++) {
+      if (groups[i].id === groupId) {
+        group = groups[i];
+      }
+    }
+    if (!group || !group.canRecover) {
+      return;
+    }
+
+    var uid = parseInt(group.uid, 16);
+    if (isNaN(uid)) {
+      state.keyResults[groupId] = { error: 'UID 无法解析，不能计算。' };
+      renderNonces();
+      return;
+    }
+
+    state.keyResults[groupId] = { loading: true };
+    renderNonces();
+
+    window.setTimeout(function () {
+      var key = null;
+      try {
+        for (var a = 0; a < group.exchanges.length && key === null; a++) {
+          for (var b = a + 1; b < group.exchanges.length && key === null; b++) {
+            var first = group.exchanges[a];
+            var second = group.exchanges[b];
+            key = Mfkey.recoverKey(
+              uid,
+              first.nt,
+              first.nr,
+              first.ar,
+              second.nt,
+              second.nr,
+              second.ar
+            );
+          }
+        }
+      } catch (error) {
+        key = null;
+      }
+
+      state.keyResults[groupId] =
+        key === null
+          ? { error: '没能解出密钥：两次认证可能不是同一把钥匙，或抓包不完整。' }
+          : { key: Mfkey.formatKey(key) };
+      renderNonces();
+    }, 40);
   }
 
   // -------------------------------------------------------------------- raw --
@@ -657,6 +826,13 @@
   }
 
   function boot() {
+    applyTheme(readPref(PREF_THEME, 'dark'));
+    state.awake = readPref(PREF_AWAKE, '0') === '1';
+    updateAwakeButton();
+    if (state.awake) {
+      setAwake(true, true);
+    }
+
     $('btn-open').addEventListener('click', function () {
       $('file-input').click();
     });
@@ -669,7 +845,6 @@
       event.target.value = '';
     });
 
-    $('btn-paste').addEventListener('click', openPaste);
     $('btn-paste-2').addEventListener('click', openPaste);
     $('paste-confirm').addEventListener('click', confirmPaste);
     $('paste-cancel').addEventListener('click', function () {
@@ -677,6 +852,19 @@
     });
 
     $('btn-export').addEventListener('click', exportTrace);
+
+    $('btn-theme').addEventListener('click', function () {
+      applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+    });
+    $('btn-awake').addEventListener('click', function () {
+      setAwake(!state.awake);
+    });
+    document.addEventListener('visibilitychange', function () {
+      // The browser drops the lock when the tab is hidden; re-take it.
+      if (state.awake && document.visibilityState === 'visible' && !wakeLock) {
+        requestWakeLock();
+      }
+    });
 
     $('format').addEventListener('change', function (event) {
       state.format = event.target.value;
@@ -715,6 +903,14 @@
     });
 
     document.addEventListener('click', function (event) {
+      var recover = event.target.closest
+        ? event.target.closest('[data-recover]')
+        : null;
+      if (recover) {
+        recoverGroup(recover.getAttribute('data-recover'));
+        return;
+      }
+
       var trigger = event.target.closest ? event.target.closest('[data-copy]') : null;
       if (!trigger) {
         return;
@@ -753,6 +949,10 @@
     // ?demo=mifare&tab=frames opens a demo capture directly (also used by the
     // screenshot script in docs/).
     var params = new URLSearchParams(window.location.search);
+    var forcedTheme = params.get('theme');
+    if (forcedTheme === 'light' || forcedTheme === 'dark') {
+      applyTheme(forcedTheme);
+    }
     var demo = params.get('demo');
     if (demo) {
       var id = demo === 'emv' ? 'emv' : 'mifare';
@@ -760,6 +960,9 @@
       var tab = params.get('tab');
       if (tab && ['summary', 'frames', 'nonces', 'raw'].indexOf(tab) !== -1) {
         setTab(tab);
+      }
+      if (params.get('recover') === '1' && state.capture.nonceGroups.length > 0) {
+        recoverGroup(state.capture.nonceGroups[0].id);
       }
     }
   }

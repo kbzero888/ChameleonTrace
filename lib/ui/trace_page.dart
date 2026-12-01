@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
@@ -6,7 +7,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../core/hf_sniff.dart';
+import '../core/mfkey.dart';
 import '../core/samples.dart';
+import '../core/settings.dart';
 import '../core/trace_format.dart';
 import 'widgets.dart';
 
@@ -16,9 +19,13 @@ enum FrameFilter { all, reader, card }
 class TracePage extends StatefulWidget {
   const TracePage({
     super.key,
+    required this.settings,
     this.initialBytes,
     this.initialName,
   });
+
+  /// Theme and keep-screen-awake preferences (owned by the app root).
+  final AppSettings settings;
 
   /// Optional capture to open right away (used by tests and for file
   /// association style launches).
@@ -45,6 +52,9 @@ class _TracePageState extends State<TracePage>
   String _query = '';
   String? _error;
   bool _busy = false;
+
+  /// Key recovery results, keyed by `HfSniffNonceGroup.id`.
+  final Map<String, _KeyState> _keyStates = <String, _KeyState>{};
 
   @override
   void initState() {
@@ -286,9 +296,25 @@ class _TracePageState extends State<TracePage>
                 icon: const Icon(Icons.folder_open_outlined),
               ),
               IconButton(
-                tooltip: '粘贴十六进制',
-                onPressed: _busy ? null : _pasteHex,
-                icon: const Icon(Icons.content_paste),
+                tooltip: widget.settings.isDark ? '切换到浅色主题' : '切换到深色主题',
+                onPressed: widget.settings.toggleTheme,
+                icon: Icon(
+                  widget.settings.isDark
+                      ? Icons.light_mode_outlined
+                      : Icons.dark_mode_outlined,
+                ),
+              ),
+              IconButton(
+                tooltip: widget.settings.keepAwake ? '屏幕常亮：已开启' : '屏幕常亮：已关闭',
+                onPressed: _toggleKeepAwake,
+                icon: Icon(
+                  widget.settings.keepAwake
+                      ? Icons.wb_sunny
+                      : Icons.wb_sunny_outlined,
+                  color: widget.settings.keepAwake
+                      ? Theme.of(context).colorScheme.primary
+                      : null,
+                ),
               ),
               IconButton(
                 tooltip: '导出 .trace',
@@ -425,14 +451,6 @@ class _TracePageState extends State<TracePage>
               '尾部 ${result.trailingBytes} 字节未使用',
               color: scheme.tertiary,
             ),
-          TextButton.icon(
-            onPressed: () => _copyText(
-              buildTranscriptText(capture, sourceName: _sourceName),
-              '已复制文本报告',
-            ),
-            icon: const Icon(Icons.copy_all, size: 18),
-            label: const Text('复制报告'),
-          ),
         ],
       ),
     );
@@ -784,9 +802,149 @@ class _TracePageState extends State<TracePage>
             ),
           _commandRow('mfkey64', mfkey64),
           if (mfkey32.isNotEmpty) _commandRow('mfkey32v2', mfkey32),
+          const Divider(height: 20),
+          _buildKeySection(group),
         ],
       ),
     );
+  }
+
+  /// "解出密钥": runs mfkey32v2 locally and shows the recovered key.
+  Widget _buildKeySection(HfSniffNonceGroup group) {
+    final theme = Theme.of(context);
+    final state = _keyStates[group.id];
+
+    if (!group.canRecover) {
+      return Text(
+        '需要同一把钥匙的两次认证（两组不同 NT）才能解出密钥。',
+        style: theme.textTheme.bodySmall,
+      );
+    }
+
+    if (state == null) {
+      return Wrap(
+        spacing: 12,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          FilledButton.icon(
+            onPressed: () => _recoverKey(group),
+            icon: const Icon(Icons.lock_open, size: 18),
+            label: const Text('解出密钥'),
+          ),
+          Text('在本机计算，约 1–3 秒', style: theme.textTheme.bodySmall),
+        ],
+      );
+    }
+
+    if (state.loading) {
+      return Row(
+        children: [
+          const SizedBox(
+            width: 16,
+            height: 16,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+          const SizedBox(width: 10),
+          Text('正在计算…', style: theme.textTheme.bodyMedium),
+        ],
+      );
+    }
+
+    if (state.key != null) {
+      final key = formatKey(state.key!);
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Text('密钥', style: theme.textTheme.labelLarge),
+              const SizedBox(width: 10),
+              SelectableText(
+                key,
+                style: kMonoStyle.copyWith(
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                  color: theme.colorScheme.primary,
+                ),
+              ),
+              IconButton(
+                tooltip: '复制密钥',
+                onPressed: () => _copyText(key, '已复制密钥 $key'),
+                icon: const Icon(Icons.copy, size: 16),
+                visualDensity: VisualDensity.compact,
+              ),
+            ],
+          ),
+          Text(
+            '已用第二次认证的密钥流校验通过',
+            style: theme.textTheme.bodySmall,
+          ),
+        ],
+      );
+    }
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(Icons.error_outline, size: 18, color: theme.colorScheme.error),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            state.error ?? '没能解出密钥。',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.error,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _recoverKey(HfSniffNonceGroup group) async {
+    final uid = int.tryParse(group.uid, radix: 16);
+    if (uid == null) {
+      setState(
+        () => _keyStates[group.id] =
+            const _KeyState(error: 'UID 无法解析，不能计算。'),
+      );
+      return;
+    }
+
+    final triples = <int>[];
+    for (final exchange in group.exchanges) {
+      triples.addAll(<int>[exchange.nt, exchange.nr, exchange.ar]);
+    }
+
+    setState(() => _keyStates[group.id] = const _KeyState(loading: true));
+
+    int? key;
+    try {
+      // Run off the UI thread: the search takes a moment.
+      key = await Isolate.run(() => recoverKeyFromExchanges(uid, triples));
+    } catch (error) {
+      key = null;
+    }
+
+    if (!mounted) {
+      return;
+    }
+    setState(() {
+      _keyStates[group.id] = key == null
+          ? const _KeyState(
+              error: '没能解出密钥：两次认证可能不是同一把钥匙，或抓包不完整。',
+            )
+          : _KeyState(key: key);
+    });
+  }
+
+  Future<void> _toggleKeepAwake() async {
+    final next = !widget.settings.keepAwake;
+    await widget.settings.setKeepAwake(next);
+    if (!mounted) {
+      return;
+    }
+    _toast(next ? '已开启屏幕常亮' : '已关闭屏幕常亮');
   }
 
   Widget _commandRow(String label, String command) {
@@ -854,4 +1012,13 @@ class _TracePageState extends State<TracePage>
       ],
     );
   }
+}
+
+/// Result of one key-recovery attempt for a nonce group.
+class _KeyState {
+  const _KeyState({this.loading = false, this.key, this.error});
+
+  final bool loading;
+  final int? key;
+  final String? error;
 }

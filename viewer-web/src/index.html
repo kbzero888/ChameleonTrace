@@ -22,7 +22,8 @@
       </div>
       <div class="actions">
         <button class="btn primary" id="btn-open" type="button">打开文件</button>
-        <button class="btn" id="btn-paste" type="button">粘贴</button>
+        <button class="btn small" id="btn-theme" type="button" title="切换明暗主题（会记住）">浅色</button>
+        <button class="btn small" id="btn-awake" type="button" title="屏幕常亮（会记住）">常亮：关</button>
         <button class="btn" id="btn-export" type="button" disabled>导出 .trace</button>
         <label class="select">
           <span>格式</span>
@@ -130,6 +131,7 @@
     <input type="file" id="file-input" hidden />
 
     <script src="hfsniff.js"></script>
+    <script src="mfkey.js"></script>
     <script src="trace.js"></script>
     <script src="app.js"></script>
   </body>

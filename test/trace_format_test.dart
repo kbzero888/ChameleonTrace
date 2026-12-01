@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:chameleon_trace/core/hf_sniff.dart';
+import 'package:chameleon_trace/core/mfkey.dart';
 import 'package:chameleon_trace/core/samples.dart';
 import 'package:chameleon_trace/core/trace_format.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -120,12 +121,28 @@ void main() {
     final group = capture.nonceGroups.single;
     expect(group.canRecover, isTrue);
     expect(buildMfkey64Command(group),
-        'mfkey64 A1B2C3D4 01020304 10111213 20212223 05060708');
+        'mfkey64 A1B2C3D4 01020304 10111213 5FEDAAF5 05060708');
     expect(
       buildMfkey32Command(group),
-      'mfkey32v2 A1B2C3D4 01020304 10111213 20212223 05060708 '
-      '30313233 40414243',
+      'mfkey32v2 A1B2C3D4 01020304 10111213 5FEDAAF5 05060708 '
+      '30313233 C9F74DE3',
     );
+  });
+
+  test('MIFARE demo can be decrypted with mfkey32v2', () {
+    final group = buildSampleCapture(SampleTrace.mifareClassic).nonceGroups.single;
+    final triples = <int>[];
+    for (final exchange in group.exchanges) {
+      triples.addAll(<int>[exchange.nt, exchange.nr, exchange.ar]);
+    }
+
+    final key = recoverKeyFromExchanges(
+      int.parse(group.uid, radix: 16),
+      triples,
+    );
+
+    expect(key, isNotNull);
+    expect(formatKey(key!), 'FFFFFFFFFFFF');
   });
 
   test('EMV demo capture produces AIDs, ATC, ARQC and decoded APDUs', () {

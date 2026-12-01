@@ -24,7 +24,7 @@ let html = template.replace(
   () => '<style>\n' + css + '\n</style>'
 );
 
-for (const name of ['hfsniff.js', 'trace.js', 'app.js']) {
+for (const name of ['hfsniff.js', 'mfkey.js', 'trace.js', 'app.js']) {
   const code = fs.readFileSync(path.join(srcDir, name), 'utf8');
   const needle = '<script src="' + name + '"></script>';
   if (!html.includes(needle)) {

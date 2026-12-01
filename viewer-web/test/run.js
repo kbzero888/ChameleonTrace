@@ -349,12 +349,32 @@ test('MIFARE demo produces UID, auth and a recoverable nonce group', () => {
   assert.equal(group.canRecover, true);
   assert.equal(
     HfSniff.buildMfkey64Command(group),
-    'mfkey64 A1B2C3D4 01020304 10111213 20212223 05060708'
+    'mfkey64 A1B2C3D4 01020304 10111213 5FEDAAF5 05060708'
   );
   assert.equal(
     HfSniff.buildMfkey32Command(group),
-    'mfkey32v2 A1B2C3D4 01020304 10111213 20212223 05060708 30313233 40414243'
+    'mfkey32v2 A1B2C3D4 01020304 10111213 5FEDAAF5 05060708 30313233 C9F74DE3'
   );
+});
+
+test('MIFARE demo can be decrypted locally', () => {
+  const group = Trace.buildSampleCapture('mifare').nonceGroups[0];
+  const uid = parseInt(group.uid, 16);
+  const first = group.exchanges[0];
+  const second = group.exchanges[1];
+
+  const key = Mfkey.recoverKey(
+    uid,
+    first.nt,
+    first.nr,
+    first.ar,
+    second.nt,
+    second.nr,
+    second.ar
+  );
+
+  assert.notEqual(key, null);
+  assert.equal(Mfkey.formatKey(key), 'FFFFFFFFFFFF');
 });
 
 test('EMV demo produces AIDs, ATC, ARQC and decoded APDUs', () => {

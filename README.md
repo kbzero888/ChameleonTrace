@@ -27,10 +27,10 @@
 
 - 自动识别两种输入格式（Proxmark3 `.trace` 和 Chameleon Ultra 原始 sniff 缓冲区），也可以在「格式」菜单里强制指定。
 - 可以把当前抓包**导出为 `.trace`**（Windows 版与网页版都支持）。
-- 「复制文本报告」把整份解析结果变成纯文本，方便贴到聊天/笔记里。
+- 每一帧、每条 mfkey 命令、整段原始数据都有独立的复制按钮（顶栏不再放复制/粘贴）。
 - 内置两个示例抓包，点一下就能看到完整效果。
 
-> 它**不**做实时抓包，也**不**替你算密钥——密钥计算仍然交给 Proxmark/mfkey 工具，本应用只负责把命令拼好。原因见第 6 节。
+> 它**不**做实时抓包；但**可以离线解出 MIFARE Classic 密钥**（mfkey32v2，纯 Dart / 纯 JS 实现，不需要外部程序）。
 
 ---
 
@@ -97,6 +97,8 @@ git push -u origin main
 
 第一次跑大约 5–10 分钟，之后有缓存会快一些。全部变绿（✓）就成功了。
 
+> `Analyze and test` 与两个编译任务现在是**并行**的：即使测试断言失败（红色的 ✗），只要 `Android APK` / `Windows EXE` 是绿的，产物就正常可用——把 `Analyze and test` 的报错日志发我即可。
+
 > 如果 Actions 页面什么都没有：说明 `.github/workflows/build.yml` 没上传成功。可以在 GitHub 网页上点 `Add file → Create new file`，文件名填 `.github/workflows/build.yml`，把本仓库里同名文件的内容粘进去，Commit 即可触发。
 >
 > 如果某个任务失败：点进失败的任务，展开红色的步骤，把报错文本发给我，我来改。
@@ -120,7 +122,7 @@ git push -u origin main
 
 ## 4. 本地编译（可选）
 
-需要：Flutter **3.50.1**（Dart 3.14）、Windows 上还需要 Visual Studio 2022 的「使用 C++ 的桌面开发」；Android 需要 Android SDK + JDK 17。
+需要：Flutter **3.50.1**（Dart 3.14）、Windows 上还需要 Visual Studio 2022 的「使用 C++ 的桌面开发」；Android 需要 Android SDK + JDK 21（17 也可以），并且要先执行一次 `flutter doctor --android-licenses` 接受许可。
 
 仓库里**故意不保存** `android/`、`windows/` 这些平台目录（避免和你的 Flutter 版本冲突），用下面的命令按你本机版本生成：
 
@@ -151,14 +153,17 @@ ChameleonTrace/
 │  ├─ main.dart                 应用入口 + 主题
 │  ├─ core/
 │  │  ├─ hf_sniff.dart          ★ 解析内核（从原项目逐行提取，948 行）
+│  │  ├─ mfkey.dart             ★ 密钥恢复：Crypto-1 + mfkey32v2（纯 Dart）
+│  │  ├─ settings.dart          主题 / 屏幕常亮的持久化
 │  │  ├─ trace_format.dart      格式识别 / 十六进制与文本工具
-│  │  └─ samples.dart           内置示例抓包
+│  │  └─ samples.dart           内置示例抓包（真实 Crypto-1 数据）
 │  └─ ui/
-│     ├─ trace_page.dart        主界面：打开/粘贴/导出 + 四个视图
+│     ├─ trace_page.dart        主界面：打开/导出 + 四个视图 + 解密钥
 │     └─ widgets.dart           帧气泡、面板、空状态等组件
-├─ test/                        3 个测试文件（含原项目的 4 个原始测试）
+├─ test/                        4 个测试文件（含原项目的 4 个原始测试 + 密钥恢复）
 ├─ viewer-web/
 │  ├─ src/hfsniff.js            同一套算法的 JavaScript 移植
+│  ├─ src/mfkey.js              密钥恢复的 JavaScript 移植
 │  ├─ src/trace.js              格式识别 / 示例 / 文本工具（JS）
 │  ├─ src/app.js, style.css, index.html   网页版界面
 │  ├─ tools/build.js            把上面这些打包成单个 HTML
@@ -185,7 +190,7 @@ ChameleonTrace/
 **有意去掉**（都与"解析"无关，去掉后才能变成独立应用）：
 
 - 设备通信层：串口 / BLE / protobuf / 命令码 / 固件能力检测；
-- mfkey32、mfkey64 的**实际密钥计算**（原项目通过 C 库 FFI 实现）——本应用只生成可复制的命令；
+- mfkey32、mfkey64 的 **C 库 FFI**（原项目做法）——本应用改为纯 Dart 移植的 mfkey32v2，见第 11 节；
 - 多语言、主题切换、词典导入导出、卡模拟等其它功能。
 
 **故意保留的上游行为**（看起来像 bug，但为了"忠实提取"没有改）：
@@ -246,7 +251,8 @@ node viewer-web/tools/build.js     # 输出到 ../chameleon-trace-viewer.html
 ## 9. 已知限制
 
 - 不做实时抓包，只解析已有文件/数据。
-- 不计算 MIFARE 密钥，只生成 `mfkey64` / `mfkey32v2` 命令。
+- 密钥恢复只实现 mfkey32v2（两次认证、同一把钥匙、不同 NT）。hardnested / staticnested / mfkey64 没有移植——mfkey64 需要的 `{at}` 目前不在解析结果里。
+- 解一次密钥约 1–3 秒（会放到后台 isolate 里算，界面不卡）。
 - 帧的时间戳和时长字段解析了但没有展示（上游也没用这两个字段）。
 - 格式自动识别是启发式的：如果某个文件识别错了，在「格式」菜单里手动指定即可。
 - 主动认证 trace 里的时间/校验位是固件合成的，不是真实射频测量值（上游文档如此说明）。
@@ -257,3 +263,31 @@ node viewer-web/tools/build.js     # 输出到 ../chameleon-trace-viewer.html
 
 本项目派生自 ChameleonUltraGUI（GPL-3.0），整体按 **GPL-3.0** 发布，见 `LICENSE`。
 内置字体 Roboto Mono 使用 Apache-2.0，见 `assets/fonts/RobotoMono-LICENSE.txt`。
+
+---
+
+## 11. 密钥恢复（mfkey32v2，新增）
+
+「随机数」页每个分组下面多了 **解出密钥** 按钮：
+
+![解出密钥](docs/shot-decrypt.png)
+
+
+- 需要**同一把钥匙的两次认证**（同一个 UID、同一个块、同一把 KeyA/KeyB，但两次的 NT 不同）。抓到更多次也无所谓，程序会自动两两尝试。
+- 结果是 48 位 MIFARE Classic 密钥（12 位十六进制），并且**用第二次认证的密钥流反算校验过**，不是猜的。
+- 计算在本机完成：Flutter 版放在后台 isolate，网页版先让界面画出「正在计算…」再算，通常 1–3 秒。
+- 找不到时会提示"两次认证可能不是同一把钥匙"。
+
+实现说明：
+
+- `lib/core/mfkey.dart` 和 `viewer-web/src/mfkey.js` 是 Proxmark3 `common/crapto1`（Crypto-1 + `lfsr_recovery32`）与 `tools/mfkey/mfkey32v2.c` 的**逐函数移植**（GPL-3.0，见文件头版权说明）。
+- 用 proxmark3 官方示例文档里的真实抓包验证过：
+  - `mfkey32v2 12345678 1AD8DF2B 1D316024 620EF048 30D6CB07 C52077E2 837AC61A` → `A0A1A2A3A4A5`
+  - `mfkey32v2 52B0F519 5417D1F8 4D545EA7 E15AC8C2 A1BA88C6 DAC1A7F4 5AE5C37F` → `FFFFFFFFFFFF`
+- 内置的 MIFARE 示例抓包也换成了真实 Crypto-1 数据，点「解出密钥」会得到 `FFFFFFFFFFFF`，可以直接对照。
+
+## 12. 主题与屏幕常亮（新增）
+
+- 顶栏两个开关：**浅色/深色**、**屏幕常亮**。
+- 两个开关都会**记住**：Flutter 版用 `shared_preferences`，网页版用 `localStorage`，下次打开保持上次的状态。
+- 屏幕常亮的实现：Flutter 用 `wakelock_plus`（Android 的 WakeLock / Windows 的保持显示）；网页版用浏览器的 Screen Wake Lock API——它要求 **https 或 localhost**，直接双击 `file://` 打开时浏览器不允许，会提示一次。
