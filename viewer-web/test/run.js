@@ -11,6 +11,7 @@
 const assert = require('node:assert/strict');
 const HfSniff = require('../src/hfsniff.js');
 const Trace = require('../src/trace.js');
+const Mfkey = require('../src/mfkey.js');
 
 let passed = 0;
 const failures = [];
@@ -379,6 +380,71 @@ test('EMV demo produces AIDs, ATC, ARQC and decoded APDUs', () => {
   assert.equal(labels[13], 'GENERATE AC  requesting ARQC');
   assert.ok(labels[15].includes('(ATC)'));
   assert.equal(labels[17], 'HALT');
+});
+
+// ------------------------------------------------------------ key recovery --
+
+test('prng_successor matches the reference vector', () => {
+  assert.equal(Mfkey.prngSuccessor(0xce844261, 64), 0x76d4468d);
+});
+
+test('keystream of a known key matches the reference', () => {
+  // Documented mfkey64 example: key 091E639CB715, uid 14579f69,
+  // nt CE844261, {nr} F8049CCB -> ks2 73F18EC2.
+  assert.equal(
+    Mfkey.keystreamFor(0x091e639cb715n, 0x14579f69, 0xce844261, 0xf8049ccb),
+    0x73f18ec2
+  );
+});
+
+test('mfkey32v2 recovers the first documented vector', () => {
+  const key = Mfkey.recoverKey(
+    0x12345678,
+    0x1ad8df2b,
+    0x1d316024,
+    0x620ef048,
+    0x30d6cb07,
+    0xc52077e2,
+    0x837ac61a
+  );
+  assert.notEqual(key, null);
+  assert.equal(Mfkey.formatKey(key), 'A0A1A2A3A4A5');
+});
+
+test('mfkey32v2 recovers the second documented vector', () => {
+  const key = Mfkey.recoverKey(
+    0x52b0f519,
+    0x5417d1f8,
+    0x4d545ea7,
+    0xe15ac8c2,
+    0xa1ba88c6,
+    0xdac1a7f4,
+    0x5ae5c37f
+  );
+  assert.notEqual(key, null);
+  assert.equal(Mfkey.formatKey(key), 'FFFFFFFFFFFF');
+});
+
+test('a synthetic capture round trips any key', () => {
+  const key = 0xa0b1c2d3e4f5n;
+  const uid = 0xdeadbeef;
+  const auth = (nt, nrEnc) => {
+    const ks = Mfkey.keystreamFor(key, uid, nt, nrEnc);
+    return { nt, nrEnc, arEnc: (ks ^ Mfkey.prngSuccessor(nt, 64)) >>> 0 };
+  };
+  const a = auth(0x11111111, 0x22222222);
+  const b = auth(0x33333333, 0x44444444);
+
+  const recovered = Mfkey.recoverKey(uid, a.nt, a.nrEnc, a.arEnc, b.nt, b.nrEnc, b.arEnc);
+
+  assert.equal(recovered, key);
+});
+
+test('identical tag nonces are rejected', () => {
+  assert.equal(
+    Mfkey.recoverKey(1, 0x11223344, 1, 1, 0x11223344, 2, 2),
+    null
+  );
 });
 
 // ------------------------------------------------------------------ report --

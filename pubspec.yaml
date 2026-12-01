@@ -12,6 +12,10 @@ dependencies:
     sdk: flutter
   # Native open / save dialogs on Android and Windows.
   file_selector: ^1.1.0
+  # Remember the theme and the keep-screen-on switch.
+  shared_preferences: ^2.5.5
+  # Keep the screen awake while reading a trace.
+  wakelock_plus: ^1.8.0
 
 dev_dependencies:
   flutter_test:
