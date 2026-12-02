@@ -306,3 +306,26 @@ node viewer-web/tools/build.js     # 输出到 ../chameleon-trace-viewer.html
 - 顶栏只有四个控件：**打开文件 / 主题 / 屏幕常亮 / 格式**（导出 .trace 移到了「原始数据」页底部）。
 - 主题和常亮都会**记住**：Flutter 版用 `shared_preferences`，网页版用 `localStorage`，下次打开保持上次的状态（主题默认「跟随系统」）。
 - 屏幕常亮的实现：Flutter 用 `wakelock_plus`（Android 的 WakeLock / Windows 的保持显示）；网页版用浏览器的 Screen Wake Lock API——它要求 **https 或 localhost**，直接双击 `file://` 打开时浏览器不允许，会提示一次。
+
+---
+
+## 13. 密钥算法自检（新增）
+
+「原始数据」页底部有一个 **密钥算法自检** 按钮。它会用 Proxmark3 官方示例的已知向量跑一遍全部三条代码路径，并弹窗显示结果：
+
+```
+PASS  mfkey32v2 已知向量   实际=A0A1A2A3A4A5
+PASS  mfkey32 已知向量     实际=FFFFFFFFFFFF
+PASS  mfkey64 已知向量     实际=091E639CB715
+PASS  recoverFromFlat 端到端  实际=091E639CB715/mfkey64
+```
+
+- 全部 `PASS` → 密钥恢复的实现是对的，问题只可能在输入数据或点的是别的分组。
+- 有 `FAIL` → 说明这一版 Dart 移植有问题，把这几行原文发出来即可定位。
+- 同一批向量也写在 `test/mfkey_test.dart` 里，所以 CI 的 `Analyze and test` 失败就代表移植坏了（APK 仍然会照常编出来，这也是为什么应用内还要有自检）。
+
+另外，密钥恢复现在会：
+
+- 在失败信息里带上**分组标识**（例如 `block 4 · KeyA：…`），不会再分不清是哪一组的按钮；
+- 在每组随机数下面显示 `AT=xxxxxxxx`（如果抓到了 `{at}`），方便核对数据完整性；
+- 后台 isolate 不可用时自动退回主 isolate 重试，并把真实的异常文本显示出来。

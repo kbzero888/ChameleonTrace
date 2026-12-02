@@ -782,8 +782,7 @@ class _TracePageState extends State<TracePage>
             Padding(
               padding: const EdgeInsets.only(bottom: 6),
               child: MonoBlock(
-                '#${i + 1}  NT=${group.exchanges[i].ntHex}  '
-                'NR=${group.exchanges[i].nrHex}  AR=${group.exchanges[i].arHex}',
+                _exchangeLine(i, group.exchanges[i]),
                 small: true,
               ),
             ),
@@ -805,7 +804,15 @@ class _TracePageState extends State<TracePage>
     );
   }
 
-  /// "解出密钥": runs mfkey32v2 locally and shows the recovered key.
+  /// One line per authentication exchange, including `{at}` when captured.
+  String _exchangeLine(int index, HfSniffNonceExchange exchange) {
+    final at = exchange.atHex;
+    return '#${index + 1}  NT=${exchange.ntHex}  '
+        'NR=${exchange.nrHex}  AR=${exchange.arHex}'
+        '${at == null ? '' : '  AT=$at'}';
+  }
+
+  /// "解出密钥": runs the recovery attacks locally and shows the key.
   Widget _buildKeySection(HfSniffNonceGroup group) {
     final theme = Theme.of(context);
     final state = _keyStates[group.id];
@@ -926,24 +933,95 @@ class _TracePageState extends State<TracePage>
     setState(() => _keyStates[group.id] = const _KeyState(loading: true));
 
     MfkeyResult? result;
+    String? failure;
     try {
       // Run off the UI thread: the search takes a moment.
-      result = await Isolate.run(() => recoverFromFlat(uid, flat));
+      result = await _runOffThread(() => recoverFromFlat(uid, flat));
     } catch (error) {
-      result = null;
+      failure = error.toString();
     }
 
     if (!mounted) {
       return;
     }
     setState(() {
-      _keyStates[group.id] = result == null
-          ? const _KeyState(
-              error: '没能解出密钥：这组认证可能不是同一把钥匙'
-                  '（例如其中一次是错误密钥的尝试），或抓包缺少 {at}。',
-            )
-          : _KeyState(key: result.key, algorithm: result.algorithm);
+      if (result != null) {
+        _keyStates[group.id] =
+            _KeyState(key: result!.key, algorithm: result!.algorithm);
+        return;
+      }
+      final where = 'block ${group.block} · Key${group.keyType}';
+      _keyStates[group.id] = _KeyState(
+        error: failure != null
+            ? '$where 计算失败：$failure'
+            : '$where：没能解出密钥。这组认证可能不是同一把钥匙'
+                '（例如其中一次是错误密钥的尝试），或抓包缺少 {at}。',
+      );
     });
+  }
+
+  /// Runs [work] on a helper isolate, falling back to the UI isolate when the
+  /// platform does not allow spawning one.
+  Future<T> _runOffThread<T>(T Function() work) async {
+    try {
+      return await Isolate.run(work);
+    } catch (_) {
+      return work();
+    }
+  }
+
+  /// Runs the built-in known-answer tests and shows the result.
+  Future<void> _showSelfTest() async {
+    List<String> lines;
+    try {
+      lines = await _runOffThread(runSelfTest);
+    } catch (error) {
+      lines = <String>['FAIL  自检本身抛异常：$error'];
+    }
+
+    if (!mounted) {
+      return;
+    }
+    final passed = lines.every((line) => line.startsWith('PASS'));
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(passed ? '自检通过' : '自检发现问题'),
+        content: SizedBox(
+          width: 620,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              for (final line in lines)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: SelectableText(
+                    line,
+                    style: kMonoSmallStyle.copyWith(
+                      color: line.startsWith('PASS')
+                          ? Theme.of(dialogContext).colorScheme.primary
+                          : Theme.of(dialogContext).colorScheme.error,
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 6),
+              Text(
+                '这些是 Proxmark3 官方示例里的已知向量。'
+                '如果某项是 FAIL，说明解密钥的实现有问题，请把这几行发出来。',
+                style: Theme.of(dialogContext).textTheme.bodySmall,
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _toggleKeepAwake() async {
@@ -1018,13 +1096,21 @@ class _TracePageState extends State<TracePage>
           child: MonoBlock(dump, small: true),
         ),
         const SizedBox(height: 12),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: OutlinedButton.icon(
-            onPressed: _exportTrace,
-            icon: const Icon(Icons.ios_share, size: 18),
-            label: const Text('导出 .trace'),
-          ),
+        Wrap(
+          spacing: 12,
+          runSpacing: 8,
+          children: [
+            OutlinedButton.icon(
+              onPressed: _exportTrace,
+              icon: const Icon(Icons.ios_share, size: 18),
+              label: const Text('导出 .trace'),
+            ),
+            OutlinedButton.icon(
+              onPressed: _showSelfTest,
+              icon: const Icon(Icons.verified_outlined, size: 18),
+              label: const Text('密钥算法自检'),
+            ),
+          ],
         ),
       ],
     );

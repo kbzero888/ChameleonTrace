@@ -123,6 +123,9 @@ class HfSniffNonceExchange {
   String get nrHex => _u32Hex(nr);
 
   String get arHex => _u32Hex(ar);
+
+  /// `{at}` in hex, or null when the trace did not capture it.
+  String? get atHex => at == null ? null : _u32Hex(at!);
 }
 
 class HfSniffNonceGroup {

@@ -792,3 +792,80 @@ MfkeyResult? recoverFromFlat(int uid, List<int> flat) {
 
   return null;
 }
+
+// ------------------------------------------------------------- self test --
+
+/// Runs known-answer tests through the *same* code paths the UI uses.
+///
+/// Returns one line per check, each prefixed with `PASS` or `FAIL`, so the app
+/// can show it in a dialog. `tests/mfkey_test.dart` asserts the same vectors;
+/// this exists because a release build can still ship a broken port if the
+/// test job was skipped.
+List<String> runSelfTest() {
+  final lines = <String>[];
+
+  void check(String name, bool ok, String detail) {
+    lines.add('${ok ? 'PASS' : 'FAIL'}  $name'
+        '${detail.isEmpty ? '' : '   实际=$detail'}');
+  }
+
+  try {
+    final key = recoverKey(
+      uid: 0x12345678,
+      nt0: 0x1AD8DF2B,
+      nr0Enc: 0x1D316024,
+      ar0Enc: 0x620EF048,
+      nt1: 0x30D6CB07,
+      nr1Enc: 0xC52077E2,
+      ar1Enc: 0x837AC61A,
+    );
+    final got = key == null ? 'null' : formatKey(key);
+    check('mfkey32v2 已知向量', got == 'A0A1A2A3A4A5', got);
+  } catch (error) {
+    check('mfkey32v2 已知向量', false, '异常 $error');
+  }
+
+  try {
+    final key = recoverKey32(
+      uid: 0x57DA41DA,
+      nt: 0x01200145,
+      nr0Enc: 0x7B70C62C,
+      ar0Enc: 0x909121F2,
+      nr1Enc: 0xF9206A8B,
+      ar1Enc: 0x908B8981,
+    );
+    final got = key == null ? 'null' : formatKey(key);
+    check('mfkey32 已知向量', got == 'FFFFFFFFFFFF', got);
+  } catch (error) {
+    check('mfkey32 已知向量', false, '异常 $error');
+  }
+
+  try {
+    final key = recoverKey64(
+      uid: 0x14579F69,
+      nt: 0xCE844261,
+      nrEnc: 0xF8049CCB,
+      arEnc: 0x0525C84F,
+      atEnc: 0x9431CC40,
+    );
+    final got = key == null ? 'null' : formatKey(key);
+    check('mfkey64 已知向量', got == '091E639CB715', got);
+  } catch (error) {
+    check('mfkey64 已知向量', false, '异常 $error');
+  }
+
+  // End to end, exactly like pressing 解出密钥 on a single-authentication group.
+  try {
+    final result = recoverFromFlat(0x14579F69, <int>[
+      0xCE844261, 0xF8049CCB, 0x0525C84F, 0x9431CC40,
+    ]);
+    final got = result == null
+        ? 'null'
+        : '${formatKey(result.key)}/${result.algorithm}';
+    check('recoverFromFlat 端到端', got == '091E639CB715/mfkey64', got);
+  } catch (error) {
+    check('recoverFromFlat 端到端', false, '异常 $error');
+  }
+
+  return lines;
+}

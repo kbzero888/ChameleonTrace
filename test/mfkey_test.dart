@@ -122,6 +122,12 @@ void main() {
     expect(recovered, key);
   });
 
+  test('built-in self test passes on the host platform', () {
+    final lines = runSelfTest();
+    final failures =
+        lines.where((line) => line.startsWith('FAIL')).toList(growable: false);
+    expect(failures, isEmpty, reason: lines.join('\n'));
+  });
   test('an incomplete keystream never yields the zero-state key', () {
     // ChameleonUltraGUI's native mfkey64 returns E54F543817DB for this input
     // (lfsr_recovery64 finds no candidate, so the key is derived from the

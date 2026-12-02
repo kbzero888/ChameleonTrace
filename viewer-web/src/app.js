@@ -636,6 +636,9 @@
           esc(HF.helpers.u32Hex(exchange.nr)) +
           '  AR=' +
           esc(HF.helpers.u32Hex(exchange.ar)) +
+          (exchange.at === null || exchange.at === undefined
+            ? ''
+            : '  AT=' + esc(HF.helpers.u32Hex(exchange.at))) +
           '</div>';
       }
       html += '</div>';
@@ -711,7 +714,7 @@
         group = groups[i];
       }
     }
-    if (!group || !group.canRecover) {
+    if (!group || (!group.canRecover && !hasTagResponse(group))) {
       return;
     }
 
@@ -737,7 +740,7 @@
         result === null
           ? {
               error:
-                '没能解出密钥：这组认证可能不是同一把钥匙（例如其中一次是错误密钥的尝试），或抓包缺少 {at}。',
+                'block ' + group.block + ' · Key' + group.keyType + '：没能解出密钥。这组认证可能不是同一把钥匙（例如其中一次是错误密钥的尝试），或抓包缺少 {at}。',
             }
           : {
               key: Mfkey.formatKey(result.key),
