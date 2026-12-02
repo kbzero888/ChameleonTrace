@@ -713,7 +713,11 @@ class _TracePageState extends State<TracePage>
       );
     }
 
-    final recoverable = groups.where((group) => group.canRecover).toList();
+    final recoverable = groups
+        .where((group) =>
+            group.canRecover ||
+            group.exchanges.any((exchange) => exchange.at != null))
+        .toList();
     final allCommands = StringBuffer();
     for (final group in groups) {
       allCommands.writeln('# UID ${group.uid} · block ${group.block} · Key${group.keyType}');
@@ -731,7 +735,8 @@ class _TracePageState extends State<TracePage>
           children: [
             Expanded(
               child: Text(
-                '共 ${groups.length} 组随机数，其中 ${recoverable.length} 组可以离线解密钥（需要 2 次认证）。',
+                '共 ${groups.length} 组随机数，其中 ${recoverable.length} 组可以离线解密钥'
+                '（需要 2 次认证，或一次带 {at} 的完整认证）。',
                 style: theme.textTheme.bodySmall,
               ),
             ),
@@ -805,9 +810,12 @@ class _TracePageState extends State<TracePage>
     final theme = Theme.of(context);
     final state = _keyStates[group.id];
 
-    if (!group.canRecover) {
+    final hasTagResponse =
+        group.exchanges.any((exchange) => exchange.at != null);
+
+    if (!group.canRecover && !hasTagResponse) {
       return Text(
-        '需要同一把钥匙的两次认证（两组不同 NT）才能解出密钥。',
+        '需要同一把钥匙的两次认证（两组不同 NT），或一次带 {at} 应答的完整认证，才能解出密钥。',
         style: theme.textTheme.bodySmall,
       );
     }
@@ -931,7 +939,8 @@ class _TracePageState extends State<TracePage>
     setState(() {
       _keyStates[group.id] = result == null
           ? const _KeyState(
-              error: '没能解出密钥：抓包可能不完整，或两次认证不是同一把钥匙。',
+              error: '没能解出密钥：这组认证可能不是同一把钥匙'
+                  '（例如其中一次是错误密钥的尝试），或抓包缺少 {at}。',
             )
           : _KeyState(key: result.key, algorithm: result.algorithm);
     });

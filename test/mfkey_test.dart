@@ -122,6 +122,21 @@ void main() {
     expect(recovered, key);
   });
 
+  test('an incomplete keystream never yields the zero-state key', () {
+    // ChameleonUltraGUI's native mfkey64 returns E54F543817DB for this input
+    // (lfsr_recovery64 finds no candidate, so the key is derived from the
+    // all-zero state). We verify, so we must return null.
+    expect(
+      recoverKey64(
+        uid: 0x4A82C13F,
+        nt: 0x69DECD7C,
+        nrEnc: 0xE9148437,
+        arEnc: 0xDCCBA8D0,
+        atEnc: 0x8107AD8E,
+      ),
+      isNull,
+    );
+  });
   test('identical tag nonces are rejected instead of looping', () {
     expect(
       recoverKey(

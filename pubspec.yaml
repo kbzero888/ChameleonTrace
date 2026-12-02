@@ -1,7 +1,7 @@
 name: chameleon_trace
 description: Standalone HF 14A (ISO14443-A) trace parser and viewer, extracted from ChameleonUltraGUI.
 publish_to: "none"
-version: 1.0.0+1
+version: 1.1.0+2
 
 environment:
   sdk: ">=3.9.0 <4.0.0"

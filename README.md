@@ -290,6 +290,17 @@ node viewer-web/tools/build.js     # 输出到 ../chameleon-trace-viewer.html
   - `mfkey32v2 52B0F519 5417D1F8 4D545EA7 E15AC8C2 A1BA88C6 DAC1A7F4 5AE5C37F` → `FFFFFFFFFFFF`
 - 内置的 MIFARE 示例抓包也换成了真实 Crypto-1 数据，点「解出密钥」会得到 `FFFFFFFFFFFF`，可以直接对照。
 
+### 与 ChameleonUltraGUI 的一次实测对比（重要）
+
+用一份真实抓包 `samples/real-key-attempts.trace` 对比过：
+
+- 这份抓包里 block 0 有两次认证，但两次用的**不是同一把钥匙**（读卡器在试钥匙，两次都没拿到标签的 `{at}` 应答），所以这一组**根本不存在**可恢复的密钥。
+- block 4 有一次完整认证（带 `{at}`），我们的 mfkey64 解出 **`D482A43FC626`**，并且 `{ar}` 和 `{at}` 两段密钥流同时校验通过——这是真的钥匙。
+- 原版 ChameleonUltraGUI 对 block 0 显示了一个 `E54F543817DB`，那是它原生库的 bug：
+  `lfsr_recovery64` 找不到候选时会返回一个**非 NULL 的空列表**，而 `mfkey64` 只判断了 `NULL`，于是接着对着**全 0 状态**做 rollback，算出一个确定性的"假密钥"。
+  我们复算过：`E54F543817DB` 正好等于用 `uid=4A82C13F, nt=69DECD7C, nr=E9148437` 对全 0 状态 rollback 的结果；它无法通过任何一段真实认证的密钥流校验。
+
+所以本应用**只显示通过校验的密钥**：解不出来就明确说解不出来，不会编一个数给你。
 ## 12. 主题与屏幕常亮（新增）
 
 - 顶栏只有四个控件：**打开文件 / 主题 / 屏幕常亮 / 格式**（导出 .trace 移到了「原始数据」页底部）。

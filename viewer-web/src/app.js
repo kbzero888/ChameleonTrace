@@ -588,7 +588,7 @@
     var allCommands = '';
     for (var i = 0; i < groups.length; i++) {
       var group = groups[i];
-      if (group.canRecover) {
+      if (group.canRecover || hasTagResponse(group)) {
         recoverable += 1;
       }
       allCommands +=
@@ -612,7 +612,7 @@
       groups.length +
       ' 组随机数，其中 ' +
       recoverable +
-      ' 组可以离线解密钥（需要 2 次认证）。</p>' +
+      ' 组可以离线解密钥（需要 2 次认证，或一次带 {at} 的完整认证）。</p>' +
       copyButton(allCommands, '复制全部 mfkey 命令', '复制全部命令', 'btn small') +
       '</div>';
 
@@ -662,9 +662,9 @@
       }
 
       html += '<div class="key-row">';
-      if (!item.canRecover) {
+      if (!item.canRecover && !hasTagResponse(item)) {
         html +=
-          '<p class="hint">需要同一把钥匙的两次认证（两组不同 NT）才能解出密钥。</p>';
+          '<p class="hint">需要同一把钥匙的两次认证（两组不同 NT），或一次带 {at} 应答的完整认证。</p>';
       } else if (!keyState) {
         html +=
           '<button class="btn small primary" type="button" data-recover="' +
@@ -691,7 +691,18 @@
     $('nonce-list').innerHTML = html;
   }
 
-  /** Runs mfkey32v2 for one nonce group, without blocking the first paint. */
+  /** True when the group contains a complete authentication {at}. */
+  function hasTagResponse(group) {
+    for (var i = 0; i < group.exchanges.length; i++) {
+      var at = group.exchanges[i].at;
+      if (at !== null && at !== undefined) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Runs the key recovery for one nonce group, without blocking the first paint. */
   function recoverGroup(groupId) {
     var groups = state.capture ? state.capture.nonceGroups : [];
     var group = null;
@@ -726,7 +737,7 @@
         result === null
           ? {
               error:
-                '没能解出密钥：抓包可能不完整，或两次认证不是同一把钥匙。',
+                '没能解出密钥：这组认证可能不是同一把钥匙（例如其中一次是错误密钥的尝试），或抓包缺少 {at}。',
             }
           : {
               key: Mfkey.formatKey(result.key),

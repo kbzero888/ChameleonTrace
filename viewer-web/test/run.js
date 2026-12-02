@@ -525,6 +525,40 @@ test('identical tag nonces are rejected', () => {
   );
 });
 
+test('real capture: only the complete authentication can be solved', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const bytes = new Uint8Array(
+    fs.readFileSync(
+      path.join(__dirname, '..', '..', 'samples', 'real-key-attempts.trace')
+    )
+  );
+
+  const capture = Trace.loadTrace(bytes).capture;
+  assert.equal(capture.frames.length, 32);
+
+  const block0 = capture.nonceGroups.find((group) => group.block === 0);
+  const block4 = capture.nonceGroups.find((group) => group.block === 4);
+
+  // Two attempts with two different keys: nothing to recover.
+  assert.equal(Mfkey.recoverAny(0x4a82c13f, block0.exchanges), null);
+
+  // One complete authentication (with {at}): mfkey64 works.
+  const result = Mfkey.recoverAny(0x4a82c13f, block4.exchanges);
+  assert.notEqual(result, null);
+  assert.equal(result.algorithm, 'mfkey64');
+  assert.equal(Mfkey.formatKey(result.key), 'D482A43FC626');
+});
+
+test('an incomplete keystream never yields the zero-state key', () => {
+  // ChameleonUltraGUI's native mfkey64 returns E54F543817DB for this input:
+  // lfsr_recovery64 finds no candidate, its empty result is not NULL, and the
+  // key is derived from the all-zero state. We verify, so we return null.
+  assert.equal(
+    Mfkey.recoverKey64(0x4a82c13f, 0x69decd7c, 0xe9148437, 0xdccba8d0, 0x8107ad8e),
+    null
+  );
+});
 // ------------------------------------------------------------------ report --
 
 console.log('');

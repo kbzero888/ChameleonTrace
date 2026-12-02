@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:chameleon_trace/core/hf_sniff.dart';
@@ -129,6 +130,23 @@ void main() {
     );
   });
 
+  test('real capture: only the complete authentication can be solved', () {
+    final bytes = File('samples/real-key-attempts.trace').readAsBytesSync();
+    final capture = loadTrace(bytes).capture;
+    expect(capture.frames, hasLength(32));
+
+    final block0 = capture.nonceGroups.firstWhere((group) => group.block == 0);
+    final block4 = capture.nonceGroups.firstWhere((group) => group.block == 4);
+
+    // Two attempts with different keys: nothing to recover.
+    expect(recoverFromFlat(0x4A82C13F, _flatExchanges(block0)), isNull);
+
+    // One complete authentication (with {at}): mfkey64 works.
+    final result = recoverFromFlat(0x4A82C13F, _flatExchanges(block4));
+    expect(result, isNotNull);
+    expect(result!.algorithm, 'mfkey64');
+    expect(formatKey(result.key), 'D482A43FC626');
+  });
   test('MIFARE demo can be decrypted with mfkey32v2', () {
     final group = buildSampleCapture(SampleTrace.mifareClassic).nonceGroups.single;
     final flat = <int>[];
@@ -206,4 +224,12 @@ List<int> _packParityBytes(Uint8List data) {
     output.add(value);
   }
   return output;
+}
+
+List<int> _flatExchanges(HfSniffNonceGroup group) {
+  final out = <int>[];
+  for (final exchange in group.exchanges) {
+    out.addAll(<int>[exchange.nt, exchange.nr, exchange.ar, exchange.at ?? -1]);
+  }
+  return out;
 }
