@@ -50,6 +50,11 @@ jobs:
   android:
     name: Android APK
     runs-on: ubuntu-latest
+    env:
+      # Retry artifact downloads instead of failing on a single 429/timeout.
+      GRADLE_OPTS: >-
+        -Dorg.gradle.internal.repository.max.tentatives=10
+        -Dorg.gradle.internal.repository.initial.backoff=1000
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -97,29 +102,22 @@ jobs:
           sed -i 's/android:label="chameleon_trace"/android:label="Chameleon Trace"/' \
             android/app/src/main/AndroidManifest.xml || true
 
-      # The APK does not need Android Lint. Its tasks are what pull in the lint
-      # toolchain, and that download is rate limited on shared CI runners:
-      #   Could not resolve org.jetbrains.kotlin:kotlin-reflect:2.2.10
-      #   > Received status code 429 from server: Too Many Requests
-      # This init script disables those tasks for every module (app + plugins).
-      - name: Disable Android lint tasks
+      # AGP's lint toolchain (needed by extractReleaseAnnotations) pulls
+      # kotlin-reflect from Maven Central, which rate-limits shared CI IPs with
+      # HTTP 429. Put Google's Maven Central mirror first and keep
+      # mavenCentral() as a fallback.
+      - name: Prefer a Maven Central mirror
         run: |
-          mkdir -p "$HOME/.gradle/init.d"
-          cat > "$HOME/.gradle/init.d/ci-disable-lint.gradle" <<'EOF'
-          // Skip Android Lint (and AGP annotation extraction) for this build.
-          allprojects {
-              tasks.configureEach { task ->
-                  def n = task.name
-                  def lower = n.toLowerCase()
-                  if ((n.startsWith('extract') && n.endsWith('Annotations')) ||
-                      lower.startsWith('lintvital') ||
-                      lower == 'lint') {
-                      task.enabled = false
-                  }
-              }
-          }
-          EOF
-          cat "$HOME/.gradle/init.d/ci-disable-lint.gradle"
+          for f in \
+            android/build.gradle.kts android/build.gradle \
+            android/settings.gradle.kts android/settings.gradle; do
+            if [ -f "$f" ]; then
+              sed -i 's|mavenCentral()|maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }\n        mavenCentral()|g' "$f"
+              echo "patched $f"
+            fi
+          done
+          echo '--- repositories now ---'
+          grep -n -A3 'storage-download' android/build.gradle.kts android/settings.gradle.kts 2>/dev/null || true
 
       - name: Build release APK
         run: flutter build apk --release
