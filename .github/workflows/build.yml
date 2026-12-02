@@ -97,6 +97,30 @@ jobs:
           sed -i 's/android:label="chameleon_trace"/android:label="Chameleon Trace"/' \
             android/app/src/main/AndroidManifest.xml || true
 
+      # The APK does not need Android Lint. Its tasks are what pull in the lint
+      # toolchain, and that download is rate limited on shared CI runners:
+      #   Could not resolve org.jetbrains.kotlin:kotlin-reflect:2.2.10
+      #   > Received status code 429 from server: Too Many Requests
+      # This init script disables those tasks for every module (app + plugins).
+      - name: Disable Android lint tasks
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/ci-disable-lint.gradle" <<'EOF'
+          // Skip Android Lint (and AGP annotation extraction) for this build.
+          allprojects {
+              tasks.configureEach { task ->
+                  def n = task.name
+                  def lower = n.toLowerCase()
+                  if ((n.startsWith('extract') && n.endsWith('Annotations')) ||
+                      lower.startsWith('lintvital') ||
+                      lower == 'lint') {
+                      task.enabled = false
+                  }
+              }
+          }
+          EOF
+          cat "$HOME/.gradle/init.d/ci-disable-lint.gradle"
+
       - name: Build release APK
         run: flutter build apk --release
 
